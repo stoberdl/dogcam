@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 import onvif
 from onvif import ONVIFCamera
+from zeep.transports import Transport
 
 WSDL = os.path.join(os.path.dirname(os.path.dirname(onvif.__file__)), "wsdl")
 if not os.path.isdir(WSDL):
@@ -25,7 +26,7 @@ class Ptz:
         """grab() must return a fresh BGR frame (any size)."""
         ip = url.split("@")[1].split(":")[0]
         user, pw = url.split("//")[1].split("@")[0].split(":")
-        self.svc = ONVIFCamera(ip, 8899, user, pw, WSDL).create_ptz_service()
+        self.svc = ONVIFCamera(ip, 8899, user, pw, WSDL, transport=Transport(timeout=10, operation_timeout=10)).create_ptz_service()
         self.tok = "Profile_token1"
         self.grab = grab
         self.at = None                     # (tilt_s, steps) we are parked at, None = unknown
