@@ -61,15 +61,26 @@ def notify(title, msg, frame=None, priority=3, tags="dog"):
 
 def frames(url, fps):
     cmd = [CFG["ffmpeg"], "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
-           "-i", url, "-vf", f"fps={fps},scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+           "-timeout", "10000000", "-i", url, "-vf", f"fps={fps},scale={W}:{H}",
+           "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                          creationflags=subprocess.CREATE_NO_WINDOW)
     size = W * H * 3
+    last = [time.time()]
+
+    def watchdog():                            # a camera can go quiet without closing the stream
+        while p.poll() is None:
+            if time.time() - last[0] > 30:
+                log.warning("stream stalled for 30s - restarting it")
+                p.kill()
+            time.sleep(5)
+    threading.Thread(target=watchdog, daemon=True).start()
     try:
         while True:
             buf = p.stdout.read(size)
             if len(buf) < size:
                 return
+            last[0] = time.time()
             yield np.frombuffer(buf, np.uint8).reshape(H, W, 3)
     finally:
         p.kill()
@@ -180,6 +191,9 @@ class Tracker:
         self.room, self.flex = room, flex
         self.cams = [room, flex]
         self.views = {p.stem: edges(cv2.imread(str(p))) for p in (HERE / "views").glob("*.jpg")}
+        import ptzctl
+        self.view_feats = {p.stem: ptzctl.features(cv2.imread(str(p))) for p in (HERE / "views").glob("*.jpg")}
+        self.flex_ptz, self.reaim_t = None, 0.0
         self.mode = None                       # flex placement: door_inside / outdoor / ...
         self.outside, self.out_t = False, 0.0
         self.pending_out = None                # time she seemed to go out, awaiting confirmation
@@ -188,6 +202,7 @@ class Tracker:
         self.wake = None                       # {"cam", "t", "dur"} awaiting where she went
         self.last_wake_t = 0.0
         self.view_check_t = 0.0
+        self.view_cand, self.view_n = None, 0
 
     def run(self):
         while True:
@@ -221,15 +236,53 @@ class Tracker:
         scores = {k: float(cv2.matchTemplate(cur, v, cv2.TM_CCOEFF_NORMED)[0, 0]) for k, v in self.views.items()}
         best = max(scores, key=scores.get, default=None)
         mode = best if best and scores[best] > 0.35 else "outdoor"
-        if self.mode and mode != self.mode and self.flex.seen_recently(30):
-            return                             # she is blocking the lens, not a camera move
+        # The cam gets switched off/on (privacy mode) and comes back aimed a bit differently:
+        # find the reference view by features and shift the flap box to where the door is now.
+        import ptzctl
+        cur_f = ptzctl.features(frame)
+        offs = {k: ptzctl.offset(cur_f, f) for k, f in self.view_feats.items()}
+        offs = {k: o for k, o in offs.items() if o is not None and abs(o[0]) < 280}
+        if offs:
+            mode = min(offs, key=lambda k: abs(offs[k][0]))
+            self.adjust_flap(mode, offs[mode])
+        if self.mode and mode != self.mode:
+            flap = any(r[0] > time.time() - 60 and r[1] > FLAP_MOTION for r in list(self.flex.door_log))
+            if self.flex.seen_recently(30) or flap:
+                self.view_cand = None          # she is blocking the lens / using the door, not a camera move
+                return
+            self.view_cand, self.view_n = mode, (self.view_n + 1 if self.view_cand == mode else 1)
+            if self.view_n < 3:                # must look moved on 3 checks in a row (~90s)
+                return
         if mode != self.mode:
             log.info("flex view -> %s (scores %s)", mode, {k: round(v, 2) for k, v in scores.items()})
-            self.flex.flap = CFG["views"].get(mode, {}).get("flap")
+            self.flex.flap = self.flex.flap if mode in offs else CFG["views"].get(mode, {}).get("flap")
             self.flex.area = CFG["views"].get(mode, {}).get("area", "outdoor")
             if self.mode is not None:
                 notify("Flex cam moved", f"Now treating it as: {self.flex.area}", priority=2, tags="camera")
             self.mode = mode
+
+    def adjust_flap(self, mode, off):
+        base = CFG["views"].get(mode, {}).get("flap")
+        if not base:
+            return
+        dx, dy = off[0] / 640, off[1] / 360         # view centre now sits this far from the reference's
+        x1, y1, x2, y2 = base["box"]
+        box = [min(max(v, 0.0), 1.0) for v in (x1 - dx, y1 - dy, x2 - dx, y2 - dy)]
+        if box[2] - box[0] < 0.1 or box[3] - box[1] < 0.1:
+            box = base["box"]
+        self.flex.flap = {"box": box, "room_x": min(max(base["room_x"] - dx, 0.3), 0.95)}
+        self.flex._prev_flap = None
+        now = time.time()
+        if abs(off[0]) > 120 and now - self.reaim_t > 120 and not self.flex.seen_recently(60):
+            self.reaim_t = now                       # well off: turn back toward the door a little
+            try:
+                import ptzctl
+                if self.flex_ptz is None:
+                    self.flex_ptz = ptzctl.Ptz(self.flex.url, self.flex.fresh_frame)
+                log.info("flex cam %dpx off the door view - turning back", off[0])
+                self.flex_ptz.move(-np.sign(off[0]) * 1.0, 0, min(1.0, abs(off[0]) / 300))
+            except Exception as e:
+                log.warning("flex re-aim failed: %s", e)
 
     # --- outdoor ---------------------------------------------------------------------
     def door_events(self, now):
@@ -267,7 +320,7 @@ class Tracker:
             self.pending_out = (t, snap)
         elif direction == "in" and self.outside:
             self.outside = False
-            notify("Dog came back inside", f"Out on the outdoor for {dur(t - self.out_t)}",
+            notify("Dog came back inside", f"Out on the outdoor for {dur(max(0, t - self.out_t))}",
                    self.room.snap if self.room.seen_recently(30) else None, tags="dog,house")
         elif direction == "in" and self.pending_out:
             log.info("quick peek outside - not reported")
