@@ -401,7 +401,9 @@ class MessWatch:
             "dog poop on the floor", "dog diarrhea on the floor"]
     OTHER = ["a clean floor", "a rug", "a dog toy", "a shoe", "a sock", "clothes on the floor",
              "a piece of paper", "a shadow on the floor", "sunlight on the floor", "a dog bowl",
-             "a robot vacuum", "a bag", "a cable", "a white dog lying down", "dog hair", "a towel"]
+             "a robot vacuum", "a bag", "a cable", "a white dog lying down", "dog hair", "a towel",
+             "a tuft of white dog fur", "a clump of fluffy dog hair", "a dust bunny", "lint on the floor",
+             "a white fluffy dog toy"]
     clip = None
     clip_lock = threading.Lock()
 
@@ -500,11 +502,18 @@ class MessWatch:
                 log.info("%s: new object %s where Dog wasn't - ignored", cam.name, c["box"])
                 continue
             box = [int(v) for v in np.array(c["box"]) * [W / 640, H / 360, W / 640, H / 360]]
+            sat, val = self.blob_colour(frame, c["box"], mask)
+            if sat < 25 and val > 200:         # bright white: a tuft of her fur or lint (puke is duller)
+                log.info("%s: spot %s is bright white (S%d V%d) - fur or lint, ignored", cam.name, c["box"], sat, val)
+                continue
+            if c["box"][2] * c["box"][3] < 0.0025 * area:   # smaller than a puddle could be (~24x24px)
+                log.info("%s: spot %s too small for puke - ignored", cam.name, c["box"])
+                continue
             p, top = self.spot_score(frame, box)
             before = self.spot_score(self.clean, box)[0] if self.clean is not None else 0.0
             log.info("%s: spot %s mess_p=%.2f (before %.2f) top=%s", cam.name, c["box"], p, before,
                      [(l, round(q, 2)) for q, l in top])
-            if p >= MESS_P and p - before >= 0.2:
+            if p >= MESS_P and p - before >= 0.15:
                 X, Y, BW, BH = box
                 shot = cv2.rectangle(frame.copy(), (X - 20, Y - 20), (X + BW + 20, Y + BH + 20), (0, 0, 255), 4)
                 notify("Possible puke on the floor!", f"{cam.area}: looks like {top[0][1]} ({p:.0%})",
@@ -515,6 +524,14 @@ class MessWatch:
         self.ref[still] = 0.95 * self.ref[still] + 0.05 * lab[still]
         if not self.cands and mask.mean() < 0.01:
             self.clean = frame                 # last view of the floor with nothing new on it
+
+    @staticmethod
+    def blob_colour(frame, b, mask):
+        x, y, w, h = b
+        hsv = cv2.cvtColor(cv2.resize(frame, (640, 360))[y:y + h, x:x + w], cv2.COLOR_BGR2HSV)
+        m = mask[y:y + h, x:x + w] > 0
+        px = hsv[m] if m.sum() >= 10 else hsv.reshape(-1, 3)
+        return float(np.median(px[:, 1])), float(np.median(px[:, 2]))
 
     def spot_score(self, img, box):
         """CLIP is touchy about framing, so average a few crop sizes / offsets."""
