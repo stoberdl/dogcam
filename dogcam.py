@@ -1,0 +1,592 @@
+"""Dog tracker: local dog detection on the RTSP cams -> rare state-change pushes via ntfy.
+
+Nothing here calls a cloud AI. YOLO (dog/person) and CLIP (mess check) run on this PC;
+ntfy.sh only carries the phone push.
+
+Notifies on: nap start, wake up (merged with where she went), outdoor out / back in,
+and immediately on a likely puke / bile / poop spot on the floor.
+"""
+import json, logging, os, subprocess, threading, time
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")       # CLIP weights are cached; start fine without internet
+from collections import deque
+from pathlib import Path
+
+import cv2
+import numpy as np
+import requests
+from ultralytics import YOLO
+
+HERE = Path(__file__).parent
+CFG = json.loads((HERE / "config.json").read_text())
+W, H = 1280, 720                                   # analysis resolution
+CONF = CFG.get("min_conf", 0.45)
+NAP_S = CFG.get("nap_min", 15) * 60                # still this long = napping
+OUT_CONFIRM_S = CFG.get("out_confirm_s", 90)       # quick peeks outside are not reported
+IN_GONE_S = CFG.get("in_gone_s", 300)              # outdoor cam empty this long = she came in
+FLAP_MOTION = CFG.get("flap_motion", 8.0)          # mean pixel change in the flap = flap moving
+MESS_P = CFG.get("mess_p", 0.55)                   # CLIP probability needed for a mess alert
+PERSON, CAT, DOG, SHEEP = 0, 15, 16, 18
+
+logging.basicConfig(filename=HERE / "dogcam.log", level=logging.INFO,
+                    format="%(asctime)s %(threadName)s %(message)s", force=True)
+log = logging.getLogger()
+for noisy in ("httpx", "open_clip", "root.open_clip", "huggingface_hub", "urllib3"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
+
+yolo = YOLO(str(HERE / "yolo11s.pt"))
+yolo_lock = threading.Lock()
+
+
+def dur(s):
+    m = int(s // 60)
+    return f"{m // 60}h {m % 60}m" if m >= 60 else f"{m}m"
+
+
+def notify(title, msg, frame=None, priority=3, tags="dog"):
+    log.info("NOTIFY %s | %s", title, msg)
+    headers = {"Title": title, "Message": msg, "Priority": str(priority), "Tags": tags}
+    data = b""
+    if frame is not None:
+        data = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+        headers["Filename"] = "dog.jpg"
+
+    def send():
+        try:
+            requests.put(f"https://ntfy.sh/{CFG['ntfy_topic']}", data=data, headers=headers, timeout=20)
+        except Exception as e:
+            log.warning("ntfy failed: %s", e)
+    threading.Thread(target=send, daemon=True).start()
+
+
+def frames(url, fps):
+    cmd = [CFG["ffmpeg"], "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
+           "-i", url, "-vf", f"fps={fps},scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+    size = W * H * 3
+    try:
+        while True:
+            buf = p.stdout.read(size)
+            if len(buf) < size:
+                return
+            yield np.frombuffer(buf, np.uint8).reshape(H, W, 3)
+    finally:
+        p.kill()
+
+
+def edges(frame):
+    g = cv2.cvtColor(cv2.resize(frame, (320, 180)), cv2.COLOR_BGR2GRAY)
+    return cv2.GaussianBlur(cv2.Canny(g, 60, 150), (9, 9), 0).astype(np.float32)
+
+
+class Cam:
+    """One RTSP stream: runs YOLO on every sampled frame and keeps what the tracker needs."""
+
+    def __init__(self, c):
+        self.name, self.url, self.fps = c["name"], c["url"], c.get("fps", 2)
+        self.area = c.get("area", self.name)
+        self.flap = c.get("flap")              # inside-door view: flap box + where the room side starts
+        self.lock = threading.Lock()
+        self.frame = None
+        self.hits = deque(maxlen=4)
+        self.seen_t = 0.0                      # last confirmed sighting (2 of last 4 frames)
+        self.raw_t = 0.0                       # last single-frame sighting
+        self.person_t = 0.0
+        self.box = None                        # last confirmed box, normalised xyxy
+        self.track = deque()                   # (t, cx, cy) confirmed sightings, for naps
+        self.boxes = deque()                   # (t, box) raw sightings, for "was she on this spot"
+        self.door_log = deque()                # (t, flap_motion, dog_room_side, dog_any, white)
+        self.snap = None                       # last frame with her in it (annotated)
+        self._prev_flap = None
+        self.frame_t = 0.0
+        self.spot = None                       # mapped spot the PTZ is parked at (ceiling cam)
+        self.moving = False
+        self.moved_t = 0.0
+
+    def fresh_frame(self):
+        t0 = time.time()
+        while self.frame_t <= t0:
+            time.sleep(0.1)
+        return self.frame
+
+    def parked(self):
+        return not self.moving and time.time() - self.moved_t > 4
+
+    def run(self):
+        while True:
+            log.info("%s connecting", self.name)
+            for frame in frames(self.url, self.fps):
+                try:
+                    self.process(frame)
+                except Exception:
+                    log.exception("process")
+            log.info("%s stream dropped, retrying in 10s", self.name)
+            time.sleep(10)
+
+    def process(self, frame):
+        now = time.time()
+        with yolo_lock:
+            r = yolo(frame, classes=[PERSON, CAT, DOG, SHEEP], conf=0.3, verbose=False)[0]
+        cls, conf, xyxy = r.boxes.cls.tolist(), r.boxes.conf.tolist(), r.boxes.xyxyn.tolist()
+        # Dog is a white fluffy dog; from above YOLO sometimes calls her cat or sheep
+        dogs = [(p, b) for c, p, b in zip(cls, conf, xyxy)
+                if (c == DOG and p >= CONF) or (c in (CAT, SHEEP) and p >= 0.6)]
+        best = max(dogs, default=None)
+        with self.lock:
+            self.hits.append(best is not None)
+            self.frame, self.frame_t = frame, now
+            if not self.parked():
+                self.hits[-1] = False          # blurred / shifting view: don't count sightings
+                return
+            if any(c == PERSON and p >= 0.5 for c, p in zip(cls, conf)):
+                self.person_t = now
+            if best:
+                self.raw_t = now
+                self.boxes.append((now, best[1], self.spot))
+                x1, y1, x2, y2 = (int(v) for v in np.array(best[1]) * [W, H, W, H])
+                self.snap = cv2.rectangle(frame.copy(), (x1, y1), (x2, y2), (0, 200, 255), 3)
+                if sum(self.hits) >= 2:
+                    self.seen_t, self.box = now, best[1]
+                    self.track.append((now, (x1 + x2) / 2 / W, (y1 + y2) / 2 / H))
+            while self.track and now - self.track[0][0] > NAP_S + 120:
+                self.track.popleft()
+            while self.boxes and now - self.boxes[0][0] > 900:
+                self.boxes.popleft()
+            if self.flap:
+                self._door_frame(now, frame, best)
+
+    def _door_frame(self, now, frame, best):
+        x1, y1, x2, y2 = self.flap["box"]
+        roi = frame[int(y1 * H):int(y2 * H), int(x1 * W):int(x2 * W)]
+        g = cv2.GaussianBlur(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (9, 9), 0)
+        motion = 0.0 if self._prev_flap is None else float(cv2.absdiff(g, self._prev_flap).mean())
+        self._prev_flap = g
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        white = float(((hsv[..., 2] > 160) & (hsv[..., 1] < 60)).mean())   # her fur in the dark flap
+        room = bool(best and (best[1][0] + best[1][2]) / 2 > self.flap["room_x"])
+        self.door_log.append((now, motion, room, best is not None, white))
+        while self.door_log and now - self.door_log[0][0] > 60:
+            self.door_log.popleft()
+
+    def seen_recently(self, s):
+        return time.time() - self.seen_t < s
+
+
+class Tracker:
+    """Turns sightings into a few human-level events."""
+
+    def __init__(self, room, flex):
+        self.room, self.flex = room, flex
+        self.cams = [room, flex]
+        self.views = {p.stem: edges(cv2.imread(str(p))) for p in (HERE / "views").glob("*.jpg")}
+        self.mode = None                       # flex placement: door_inside / outdoor / ...
+        self.outside, self.out_t = False, 0.0
+        self.pending_out = None                # time she seemed to go out, awaiting confirmation
+        self.door_done_t = 0.0
+        self.nap = None                        # {"cam", "start", "pos"}
+        self.wake = None                       # {"cam", "t", "dur"} awaiting where she went
+        self.last_wake_t = 0.0
+        self.view_check_t = 0.0
+
+    def run(self):
+        while True:
+            time.sleep(1)
+            try:
+                self.step()
+            except Exception:
+                log.exception("tracker")
+
+    def step(self):
+        now = time.time()
+        if now - self.view_check_t > 30:
+            self.view_check_t = now
+            self.check_view()
+        if self.mode == "door_inside":
+            self.door_events(now)
+        elif self.mode == "outdoor":
+            self.outdoor_cam(now)
+        self.confirm_out(now)
+        self.back_in_without_door(now)
+        self.naps(now)
+        self.resolve_wake(now)
+
+    # --- where is the flex cam pointed -------------------------------------------------
+    def check_view(self):
+        with self.flex.lock:
+            frame = self.flex.frame
+        if frame is None:
+            return
+        cur = edges(frame)
+        scores = {k: float(cv2.matchTemplate(cur, v, cv2.TM_CCOEFF_NORMED)[0, 0]) for k, v in self.views.items()}
+        best = max(scores, key=scores.get, default=None)
+        mode = best if best and scores[best] > 0.35 else "outdoor"
+        if self.mode and mode != self.mode and self.flex.seen_recently(30):
+            return                             # she is blocking the lens, not a camera move
+        if mode != self.mode:
+            log.info("flex view -> %s (scores %s)", mode, {k: round(v, 2) for k, v in scores.items()})
+            self.flex.flap = CFG["views"].get(mode, {}).get("flap")
+            self.flex.area = CFG["views"].get(mode, {}).get("area", "outdoor")
+            if self.mode is not None:
+                notify("Flex cam moved", f"Now treating it as: {self.flex.area}", priority=2, tags="camera")
+            self.mode = mode
+
+    # --- outdoor ---------------------------------------------------------------------
+    def door_events(self, now):
+        """Flex cam inside by the dog door: read direction from flap motion vs room-side sightings."""
+        with self.flex.lock:
+            log_ = [r for r in self.flex.door_log if r[0] > self.door_done_t]
+        if not log_:
+            return
+        flap_t = [r[0] for r in log_ if r[1] > FLAP_MOTION]
+        if not flap_t or now - flap_t[-1] < 8:  # wait until the flap has settled
+            return
+        base = float(np.median([r[4] for r in self.flex.door_log]))
+        dog_at_flap = [r[0] for r in log_ if (r[3] or r[4] - base > 0.15) and abs(r[0] - np.mean(flap_t)) < 6]
+        self.door_done_t = flap_t[-1]
+        if not dog_at_flap:
+            log.info("flap moved without Dog (max motion %.1f) - ignored", max(r[1] for r in log_))
+            return
+        room_t = [r[0] for r in log_ if r[2]]
+        if room_t:
+            direction = "out" if np.mean(room_t) < np.mean(flap_t) else "in"
+        else:
+            direction = "in" if self.outside else "out"
+        log.info("door event: %s (flap %d frames, room-side %d)", direction, len(flap_t), len(room_t))
+        self.went(direction, flap_t[0], self.flex.snap)
+
+    def outdoor_cam(self, now):
+        """Flex cam on the outdoor facing the door: seeing her there means she is out."""
+        if not self.outside and self.pending_out is None and self.flex.seen_recently(5):
+            self.went("out", self.flex.seen_t, self.flex.snap)
+        if self.outside and (now - self.flex.seen_t > IN_GONE_S or self.room.seen_t > self.flex.seen_t + 5):
+            self.went("in", self.flex.seen_t, None)
+
+    def went(self, direction, t, snap):
+        if direction == "out" and not self.outside:
+            self.pending_out = (t, snap)
+        elif direction == "in" and self.outside:
+            self.outside = False
+            notify("Dog came back inside", f"Out on the outdoor for {dur(t - self.out_t)}",
+                   self.room.snap if self.room.seen_recently(30) else None, tags="dog,house")
+        elif direction == "in" and self.pending_out:
+            log.info("quick peek outside - not reported")
+            self.pending_out = None
+
+    def confirm_out(self, now):
+        if not self.pending_out or now - self.pending_out[0] < OUT_CONFIRM_S:
+            return
+        t, snap = self.pending_out
+        self.pending_out = None
+        if self.room.seen_t > t + 3:
+            log.info("out event cancelled - seen inside afterwards")
+            return
+        if self.mode == "outdoor" and now - self.flex.seen_t > 60:
+            log.info("out event cancelled - only a brief visit")
+            return
+        self.outside, self.out_t = True, t
+        if self.wake and t - self.wake["t"] < 300:
+            notify("Dog woke up and went out", f"Onto the outdoor after a {dur(self.wake['dur'])} nap", snap,
+                   tags="dog,sunny")
+            self.wake = None
+        else:
+            notify("Dog went out on the outdoor", time.strftime("At %I:%M %p", time.localtime(t)), snap,
+                   tags="dog,sunny")
+
+    def back_in_without_door(self, now):
+        if self.outside and self.mode != "outdoor" and self.room.seen_t > self.out_t + OUT_CONFIRM_S + 5:
+            self.went("in", self.room.seen_t, None)
+
+    # --- naps ------------------------------------------------------------------------
+    def naps(self, now):
+        if self.nap is None:
+            if now - self.last_wake_t < 600:
+                return
+            for cam in self.cams:
+                with cam.lock:
+                    pts = [p for p in cam.track if now - p[0] <= NAP_S]
+                if len(pts) < 0.4 * NAP_S * cam.fps or now - pts[0][0] < NAP_S - 60:
+                    continue
+                xy = np.array([p[1:] for p in pts])
+                pos = np.median(xy, axis=0)
+                if np.percentile(np.linalg.norm(xy - pos, axis=1), 90) > 0.06:
+                    continue
+                self.nap = {"cam": cam, "start": pts[0][0], "pos": pos}
+                notify("Dog is napping", f"In the {cam.area} since "
+                       + time.strftime("%I:%M %p", time.localtime(pts[0][0])), cam.snap, priority=2,
+                       tags="dog,zzz")
+                return
+        else:
+            cam = self.nap["cam"]
+            with cam.lock:
+                recent = [p[1:] for p in cam.track if now - p[0] <= 30]
+            moved = len(recent) >= 5 and np.linalg.norm(np.median(recent, axis=0) - self.nap["pos"]) > 0.12
+            gone = now - cam.seen_t > 300      # curled up so YOLO lost her doesn't count until 5 min
+            if moved or gone or (cam is self.room and (self.pending_out or self.outside)):
+                t = now if moved else cam.seen_t
+                self.wake = {"cam": cam, "t": t, "dur": t - self.nap["start"]}
+                self.nap, self.last_wake_t = None, now
+
+    def resolve_wake(self, now):
+        """Wait a bit after she wakes so one message can say where she went."""
+        if not self.wake or now - self.wake["t"] < 120 or self.pending_out:
+            return
+        w, self.wake = self.wake, None
+        nap = f"after a {dur(w['dur'])} nap"
+        here = [c for c in self.cams if c.seen_recently(30)]
+        if w["cam"] in here:
+            notify("Dog woke up", f"{nap.capitalize()}, still in the {w['cam'].area}", w["cam"].snap, tags="dog")
+        elif here:
+            notify("Dog woke up", f"{nap.capitalize()}, now in the {here[0].area}", here[0].snap, tags="dog")
+        else:
+            notify("Dog woke up and wandered off", f"Left the {w['cam'].area} {nap}", tags="dog")
+
+
+class MessWatch:
+    """New, persistent spot on the floor where Dog just was -> CLIP check -> urgent alert."""
+    MESS = ["dog vomit on the floor", "yellow foamy bile on the floor", "a puddle of puke on the floor",
+            "dog poop on the floor", "dog diarrhea on the floor"]
+    OTHER = ["a clean floor", "a rug", "a dog toy", "a shoe", "a sock", "clothes on the floor",
+             "a piece of paper", "a shadow on the floor", "sunlight on the floor", "a dog bowl",
+             "a robot vacuum", "a bag", "a cable", "a white dog lying down", "dog hair", "a towel"]
+    clip = None
+    clip_lock = threading.Lock()
+
+    def __init__(self, cam):
+        self.cam = cam
+        self.ref = None
+        self.clean = None                      # full-res frame from before anything new appeared
+        self.cands = []                        # {"box", "first", "n", "dog_was_here"}
+        self.spot = None                       # PTZ spot the above belong to
+        self.by_spot = {}
+
+    @classmethod
+    def load_clip(cls):
+        import open_clip, torch
+        model, _, pre = open_clip.create_model_and_transforms("ViT-B-32", pretrained="laion2b_s34b_b79k")
+        tok = open_clip.get_tokenizer("ViT-B-32")
+        with torch.no_grad():
+            text = model.encode_text(tok(cls.MESS + cls.OTHER))
+            text /= text.norm(dim=-1, keepdim=True)
+        cls.clip = (model.eval(), pre, text, torch)
+        log.info("CLIP loaded")
+
+    @classmethod
+    def warm(cls):
+        with cls.clip_lock:
+            if cls.clip is None:
+                cls.load_clip()
+
+    @classmethod
+    def mess_score(cls, crop_bgr):
+        from PIL import Image
+        cls.warm()
+        with cls.clip_lock:
+            model, pre, text, torch = cls.clip
+            img = pre(Image.fromarray(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB))).unsqueeze(0)
+            with torch.no_grad():
+                f = model.encode_image(img)
+                f /= f.norm(dim=-1, keepdim=True)
+                probs = (100 * f @ text.T).softmax(-1)[0].tolist()
+        labels = cls.MESS + cls.OTHER
+        top = sorted(zip(probs, labels), reverse=True)[:3]
+        return sum(probs[:len(cls.MESS)]), top
+
+    def run(self):
+        while True:
+            time.sleep(5)
+            try:
+                self.check()
+            except Exception:
+                log.exception("mess check")
+
+    def check(self):
+        cam, now = self.cam, time.time()
+        with cam.lock:
+            frame = cam.frame
+            if frame is None or not cam.parked() or now - cam.raw_t < 15 or now - cam.person_t < 15:
+                return                         # moving, or someone in view: things are moving / covered
+            history = [(t, b) for t, b, s in cam.boxes if s == cam.spot]
+            spot = cam.spot
+        if spot != self.spot:                  # PTZ parked somewhere else: swap in that spot's floor memory
+            self.by_spot[self.spot] = (self.ref, self.clean, self.cands)
+            self.ref, self.clean, self.cands = self.by_spot.get(spot, (None, None, []))
+            self.spot = spot
+        lab = cv2.GaussianBlur(cv2.cvtColor(cv2.resize(frame, (640, 360)), cv2.COLOR_BGR2LAB), (7, 7), 0)
+        lab = lab.astype(np.float32)
+        if self.ref is None:
+            self.ref, self.clean = lab, frame
+            return
+        # cancel global light / colour shifts (smart lights) before differencing
+        lab += np.median(self.ref.reshape(-1, 3), 0) - np.median(lab.reshape(-1, 3), 0)
+        mask = (np.linalg.norm(lab - self.ref, axis=2) > 22).astype(np.uint8)
+        if mask.mean() > 0.25:                 # big lighting change or the camera moved
+            self.ref, self.clean, self.cands = lab, frame, []
+            return
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+        area = 640 * 360
+        blobs = [tuple(int(v) for v in s[:4]) for s in stats[1:] if 0.0004 * area <= s[4] <= 0.03 * area]
+
+        kept = []
+        for b in blobs:
+            c = next((c for c in self.cands if iou(c["box"], b) > 0.3), None)
+            if c:
+                c["box"], c["n"] = b, c["n"] + 1
+            else:
+                c = {"box": b, "first": now, "n": 1, "dog_was_here": dog_was_here(b, history, now)}
+            kept.append(c)
+        self.cands = kept
+
+        for c in [c for c in self.cands if c["n"] >= 6]:   # ~30 s unchanged with nobody around
+            self.cands.remove(c)
+            x, y, w, h = c["box"]
+            self.ref[y:y + h, x:x + w] = lab[y:y + h, x:x + w]   # absorb so it is judged once
+            if not c["dog_was_here"]:
+                log.info("%s: new object %s where Dog wasn't - ignored", cam.name, c["box"])
+                continue
+            box = [int(v) for v in np.array(c["box"]) * [W / 640, H / 360, W / 640, H / 360]]
+            p, top = self.spot_score(frame, box)
+            before = self.spot_score(self.clean, box)[0] if self.clean is not None else 0.0
+            log.info("%s: spot %s mess_p=%.2f (before %.2f) top=%s", cam.name, c["box"], p, before,
+                     [(l, round(q, 2)) for q, l in top])
+            if p >= MESS_P and p - before >= 0.2:
+                X, Y, BW, BH = box
+                shot = cv2.rectangle(frame.copy(), (X - 20, Y - 20), (X + BW + 20, Y + BH + 20), (0, 0, 255), 4)
+                notify("Possible puke on the floor!", f"{cam.area}: looks like {top[0][1]} ({p:.0%})",
+                       shot, priority=5, tags="warning,dog")
+
+        # slowly follow sunlight etc., but never inside a changed area
+        still = cv2.dilate(mask, np.ones((15, 15), np.uint8)) == 0
+        self.ref[still] = 0.95 * self.ref[still] + 0.05 * lab[still]
+        if not self.cands and mask.mean() < 0.01:
+            self.clean = frame                 # last view of the floor with nothing new on it
+
+    def spot_score(self, img, box):
+        """CLIP is touchy about framing, so average a few crop sizes / offsets."""
+        x, y, w, h = box
+        ps, tops = [], []
+        for f in (0.25, 0.45, 0.7):
+            for dx, dy in ((0, 0), (8, -6), (-8, 6)):
+                pad = int(max(w, h) * f)
+                crop = img[max(0, y - pad + dy):min(H, y + h + pad + dy), max(0, x - pad + dx):min(W, x + w + pad + dx)]
+                p, top = self.mess_score(crop)
+                ps.append(p)
+                tops.append(top)
+        return float(np.mean(ps)), tops[int(np.argmax(ps))]
+
+
+def iou(a, b):
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    ix = max(0, min(ax + aw, bx + bw) - max(ax, bx))
+    iy = max(0, min(ay + ah, by + bh) - max(ay, by))
+    inter = ix * iy
+    return inter / float(aw * ah + bw * bh - inter)
+
+
+def dog_was_here(b, history, now):
+    """Did Dog stand over this spot in the last 10 minutes? (puke shows up where she was)"""
+    x, y, w, h = b
+    cx, cy = (x + w / 2) / 640, (y + h / 2) / 360
+    for t, (x1, y1, x2, y2) in history:
+        mx, my = (x2 - x1) * 0.3, (y2 - y1) * 0.3
+        if now - t < 600 and x1 - mx <= cx <= x2 + mx and y1 - my <= cy <= y2 + my:
+            return True
+    return False
+
+
+def ptzctl_step():
+    import ptzctl
+    return ptzctl.STEP_S
+
+
+class Patrol:
+    """Ceiling cam: when no camera has seen Dog for a while, visit the mapped spots until she turns up."""
+    AFTER = CFG.get("patrol_after_min", 3) * 60
+    EVERY = CFG.get("patrol_every_min", 10) * 60
+    DWELL = CFG.get("patrol_dwell_s", 8)
+
+    def __init__(self, cam, flex, tracker):
+        import ptzctl
+        self.cam, self.flex, self.tracker = cam, flex, tracker
+        self.spots = sorted(CFG["spots"], key=lambda s: (s["tilt"], s["steps"]))   # fewest re-homes
+        self.home = CFG.get("home_spot", self.spots[0]["name"])
+        self.ptz = ptzctl.Ptz(cam.url, cam.fresh_frame)
+        self.refs = {s["name"]: ptzctl.features(cv2.imread(str(HERE / "spots" / (s["name"] + ".jpg"))))
+                     for s in self.spots}
+        self.identify = ptzctl.identify
+        self.last = 0.0
+
+    def go(self, name):
+        s = next(s for s in self.spots if s["name"] == name)
+        cam = self.cam
+        with cam.lock:
+            cam.moving = True
+            cam.track.clear()                  # positions from the old view mean nothing now
+        seen = name
+        try:
+            self.ptz.goto(s["tilt"], s["steps"], self.refs[name])
+            for _ in range(3):                 # step counts drift; steer by what the camera actually sees
+                seen = self.identify(cam.fresh_frame(), self.refs)
+                if seen == name:
+                    break
+                other = next((o for o in self.spots if o["name"] == seen), None)
+                log.info("patrol: aimed at %s, view looks like %s", name, seen)
+                if other and other["tilt"] == s["tilt"]:
+                    n = s["steps"] - other["steps"]
+                    for _ in range(abs(n)):
+                        self.ptz.move(np.sign(n) * 1.0, 0, ptzctl_step())
+                    self.ptz.goto(s["tilt"], self.ptz.at[1], self.refs[name])   # fine-align only
+                else:
+                    self.ptz.at = None             # lost: re-home and try again
+                    self.ptz.goto(s["tilt"], s["steps"], self.refs[name])
+            seen = seen or name
+        finally:
+            with cam.lock:
+                cam.spot, cam.area = seen, seen
+                cam.moving, cam.moved_t = False, time.time()
+
+    def run(self):
+        self.go(self.home)
+        while True:
+            time.sleep(5)
+            try:
+                self.maybe_patrol()
+            except Exception:
+                log.exception("patrol")
+
+    def maybe_patrol(self):
+        now = time.time()
+        unseen = now - max(self.cam.seen_t, self.flex.seen_t)
+        t = self.tracker
+        if t.outside or t.pending_out or unseen < self.AFTER or now - self.last < self.EVERY:
+            return
+        self.last = now
+        log.info("patrol: nobody has seen her for %s", dur(unseen) if unseen < 86400 else "a while")
+        for s in self.spots:
+            self.go(s["name"])
+            time.sleep(self.DWELL)
+            if self.cam.seen_recently(self.DWELL):
+                log.info("patrol: found her at %s", self.cam.spot)
+                return
+            if self.flex.seen_recently(30) or t.pending_out:
+                log.info("patrol: she turned up on the flex cam")
+                break
+        else:
+            log.info("patrol: not found (bedroom / outdoor corner?)")
+        self.go(self.home)
+
+
+if __name__ == "__main__":
+    log.info("starting")
+    room, flex = Cam(CFG["cameras"][0]), Cam(CFG["cameras"][1])
+    for cam in (room, flex):
+        threading.Thread(target=cam.run, name=cam.name, daemon=True).start()
+        threading.Thread(target=MessWatch(cam).run, name=cam.name + " mess", daemon=True).start()
+    threading.Thread(target=MessWatch.warm, name="clip", daemon=True).start()
+    tracker = Tracker(room, flex)
+    if CFG.get("spots"):
+        threading.Thread(target=Patrol(room, flex, tracker).run, name="patrol", daemon=True).start()
+    tracker.run()
