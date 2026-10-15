@@ -19,6 +19,7 @@ from ultralytics import YOLO
 
 HERE = Path(__file__).parent
 CFG = json.loads((HERE / "config.json").read_text())
+STATE = HERE / "state.json"                          # inside/outside survives restarts
 W, H = 1280, 720                                   # analysis resolution
 CONF = CFG.get("min_conf", 0.45)
 NAP_S = CFG.get("nap_min", 15) * 60                # still this long = napping
@@ -43,9 +44,11 @@ def dur(s):
     return f"{m // 60}h {m % 60}m" if m >= 60 else f"{m}m"
 
 
-def notify(title, msg, frame=None, priority=3, tags="dog"):
+def notify(title, msg, frame=None, priority=3, tags="dog", actions=None):
     log.info("NOTIFY %s | %s", title, msg)
     headers = {"Title": title, "Message": msg, "Priority": str(priority), "Tags": tags}
+    if actions:
+        headers["Actions"] = actions
     data = b""
     if frame is not None:
         data = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
@@ -196,8 +199,16 @@ class Tracker:
         self.flex_ptz, self.reaim_t = None, 0.0
         self.mode = None                       # flex placement: door_inside / outdoor / ...
         self.outside, self.out_t = False, 0.0
+        try:
+            st = json.loads(STATE.read_text())
+            if time.time() - st["out_t"] < 6 * 3600:
+                self.outside, self.out_t = st["outside"], st["out_t"]
+                log.info("restored: outside=%s since %s", self.outside, time.strftime("%H:%M", time.localtime(self.out_t)))
+        except Exception:
+            pass
         self.pending_out = None                # time she seemed to go out, awaiting confirmation
         self.door_done_t = 0.0
+        self.last_door_t = 0.0
         self.nap = None                        # {"cam", "start", "pos"}
         self.wake = None                       # {"cam", "t", "dur"} awaiting where she went
         self.last_wake_t = 0.0
@@ -301,6 +312,11 @@ class Tracker:
             log.info("flap moved without Dog (max motion %.1f) - ignored", max(r[1] for r in log_))
             return
         room_t = [r[0] for r in log_ if r[2]]
+        since = flap_t[0] - self.last_door_t
+        if len(flap_t) < 5 or (not room_t and since < 45):
+            log.info("flap swing (%d frames, %.0fs after last trip) - not a new trip", len(flap_t), since)
+            return
+        self.last_door_t = flap_t[-1]
         if room_t:
             direction = "out" if np.mean(room_t) < np.mean(flap_t) else "in"
         else:
@@ -315,11 +331,18 @@ class Tracker:
         if self.outside and (now - self.flex.seen_t > IN_GONE_S or self.room.seen_t > self.flex.seen_t + 5):
             self.went("in", self.flex.seen_t, None)
 
+    def save(self):
+        try:
+            STATE.write_text(json.dumps({"outside": self.outside, "out_t": self.out_t}))
+        except Exception as e:
+            log.warning("state save failed: %s", e)
+
     def went(self, direction, t, snap):
         if direction == "out" and not self.outside:
             self.pending_out = (t, snap)
         elif direction == "in" and self.outside:
             self.outside = False
+            self.save()
             notify("Dog came back inside", f"Out on the outdoor for {dur(max(0, t - self.out_t))}",
                    self.room.snap if self.room.seen_recently(30) else None, tags="dog,house")
         elif direction == "in" and self.pending_out:
@@ -338,6 +361,7 @@ class Tracker:
             log.info("out event cancelled - only a brief visit")
             return
         self.outside, self.out_t = True, t
+        self.save()
         if self.wake and t - self.wake["t"] < 300:
             notify("Dog woke up and went out", f"Onto the outdoor after a {dur(self.wake['dur'])} nap", snap,
                    tags="dog,sunny")
@@ -445,7 +469,7 @@ class MessWatch:
                 probs = (100 * f @ text.T).softmax(-1)[0].tolist()
         labels = cls.MESS + cls.OTHER
         top = sorted(zip(probs, labels), reverse=True)[:3]
-        return sum(probs[:len(cls.MESS)]), top
+        return sum(probs[:len(cls.MESS)]), top, f[0].numpy()
 
     def run(self):
         while True:
@@ -509,15 +533,20 @@ class MessWatch:
             if c["box"][2] * c["box"][3] < 0.0025 * area:   # smaller than a puddle could be (~24x24px)
                 log.info("%s: spot %s too small for puke - ignored", cam.name, c["box"])
                 continue
-            p, top = self.spot_score(frame, box)
+            p, top, sig = self.spot_score(frame, box)
             before = self.spot_score(self.clean, box)[0] if self.clean is not None else 0.0
             log.info("%s: spot %s mess_p=%.2f (before %.2f) top=%s", cam.name, c["box"], p, before,
                      [(l, round(q, 2)) for q, l in top])
             if p >= MESS_P and p - before >= 0.15:
+                sim = FalseAlarms.similarity(sig)
+                if sim > FalseAlarms.MATCH:
+                    log.info("%s: spot %s looks like a past false alarm (%.2f) - ignored", cam.name, c["box"], sim)
+                    continue
                 X, Y, BW, BH = box
                 shot = cv2.rectangle(frame.copy(), (X - 20, Y - 20), (X + BW + 20, Y + BH + 20), (0, 0, 255), 4)
+                aid = FalseAlarms.remember(sig, frame[max(0, Y - 40):Y + BH + 40, max(0, X - 40):X + BW + 40])
                 notify("Possible puke on the floor!", f"{cam.area}: looks like {top[0][1]} ({p:.0%})",
-                       shot, priority=5, tags="warning,dog")
+                       shot, priority=5, tags="warning,dog", actions=FalseAlarms.action(aid))
 
         # slowly follow sunlight etc., but never inside a changed area
         still = cv2.dilate(mask, np.ones((15, 15), np.uint8)) == 0
@@ -536,15 +565,77 @@ class MessWatch:
     def spot_score(self, img, box):
         """CLIP is touchy about framing, so average a few crop sizes / offsets."""
         x, y, w, h = box
-        ps, tops = [], []
+        ps, tops, sig = [], [], None
         for f in (0.25, 0.45, 0.7):
             for dx, dy in ((0, 0), (8, -6), (-8, 6)):
                 pad = int(max(w, h) * f)
                 crop = img[max(0, y - pad + dy):min(H, y + h + pad + dy), max(0, x - pad + dx):min(W, x + w + pad + dx)]
-                p, top = self.mess_score(crop)
+                p, top, feat = self.mess_score(crop)
                 ps.append(p)
                 tops.append(top)
-        return float(np.mean(ps)), tops[int(np.argmax(ps))]
+                if f == 0.45 and dx == 0:
+                    sig = feat                 # what this spot "looks like", for false-alarm memory
+        return float(np.mean(ps)), tops[int(np.argmax(ps))], sig
+
+
+class FalseAlarms:
+    """'False alarm' button on puke alerts: the spot's CLIP look is saved and similar spots are skipped later."""
+    DIR = HERE / "false_alarms"
+    MATCH = CFG.get("false_alarm_match", 0.9)
+    TOPIC = CFG["ntfy_topic"] + "-feedback"
+    negs, lock = [], threading.Lock()
+
+    @classmethod
+    def load(cls):
+        cls.DIR.mkdir(exist_ok=True)
+        cls.negs = [np.load(p) for p in cls.DIR.glob("*.npy")]
+        log.info("false alarms remembered: %d", len(cls.negs))
+
+    @classmethod
+    def similarity(cls, sig):
+        with cls.lock:
+            return max((float(sig @ n) for n in cls.negs), default=0.0) if sig is not None else 0.0
+
+    @classmethod
+    def remember(cls, sig, crop):
+        aid = time.strftime("%Y%m%d-%H%M%S")
+        if sig is not None:                    # on disk too, so a tap still works after a restart
+            (cls.DIR / "pending").mkdir(parents=True, exist_ok=True)
+            np.save(cls.DIR / "pending" / f"{aid}.npy", sig)
+            if crop.size:
+                cv2.imwrite(str(cls.DIR / "pending" / f"{aid}.jpg"), crop)
+        return aid
+
+    @classmethod
+    def action(cls, aid):
+        return f"http, False alarm, https://ntfy.sh/{cls.TOPIC}, method=POST, body={aid}, clear=true"
+
+    @classmethod
+    def listen(cls):
+        while True:
+            try:
+                with requests.get(f"https://ntfy.sh/{cls.TOPIC}/json", stream=True, timeout=(10, 600)) as r:
+                    for line in r.iter_lines():
+                        ev = json.loads(line) if line else {}
+                        if ev.get("event") == "message":
+                            cls.mark(ev.get("message", "").strip())
+            except Exception as e:
+                log.info("feedback listener reconnecting: %s", e)
+            time.sleep(10)
+
+    @classmethod
+    def mark(cls, aid):
+        src = cls.DIR / "pending" / f"{aid}.npy"
+        if not aid.replace("-", "").isdigit() or not src.exists():
+            log.info("false-alarm tap for unknown alert %r", aid)
+            return
+        with cls.lock:
+            src.replace(cls.DIR / f"{aid}.npy")
+            jpg = src.with_suffix(".jpg")
+            if jpg.exists():
+                jpg.replace(cls.DIR / f"{aid}.jpg")
+            cls.negs.append(np.load(cls.DIR / f"{aid}.npy"))
+        log.info("marked %s as a false alarm (%d remembered)", aid, len(cls.negs))
 
 
 def iou(a, b):
@@ -656,6 +747,8 @@ if __name__ == "__main__":
         threading.Thread(target=cam.run, name=cam.name, daemon=True).start()
         threading.Thread(target=MessWatch(cam).run, name=cam.name + " mess", daemon=True).start()
     threading.Thread(target=MessWatch.warm, name="clip", daemon=True).start()
+    FalseAlarms.load()
+    threading.Thread(target=FalseAlarms.listen, name="feedback", daemon=True).start()
     tracker = Tracker(room, flex)
     if CFG.get("spots"):
         threading.Thread(target=Patrol(room, flex, tracker).run, name="patrol", daemon=True).start()
