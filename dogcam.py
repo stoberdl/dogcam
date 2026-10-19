@@ -62,6 +62,63 @@ def notify(title, msg, frame=None, priority=3, tags="dog", actions=None):
     threading.Thread(target=send, daemon=True).start()
 
 
+class Discord:
+    """Outdoor in/out alerts (title + flex cam photo) to a Discord webhook, only during set hours, with an on/off toggle."""
+    FILE = HERE / "discord.json"               # {"on": bool}
+    WINDOWS = CFG.get("discord_hours", [[9, 12], [13, 17]])   # local-time hours it may post (off over lunch)
+
+    @staticmethod
+    def _h(h):
+        return f"{h % 12 or 12}{'AM' if h < 12 or h == 24 else 'PM'}"
+
+    @classmethod
+    def hours_text(cls):
+        return ", ".join(f"{cls._h(a)}-{cls._h(b)}" for a, b in cls.WINDOWS)
+
+    @classmethod
+    def in_hours(cls):
+        h = time.localtime().tm_hour
+        return any(a <= h < b for a, b in cls.WINDOWS)
+
+    @classmethod
+    def on(cls):
+        try:
+            return bool(json.loads(cls.FILE.read_text()).get("on", True))
+        except Exception:
+            return True
+
+    @classmethod
+    def set(cls, on):
+        cls.FILE.write_text(json.dumps({"on": on}))
+        log.info("Discord posting turned %s", "ON" if on else "OFF")
+        notify(f"Discord posting {'ON' if on else 'OFF'}",
+               f"Outdoor in/out posts {cls.hours_text()}"
+               if on else "No Discord posts until you turn it back on", priority=2, tags="speech_balloon",
+               actions=cls.buttons())
+
+    @classmethod
+    def buttons(cls):
+        topic = f"https://ntfy.sh/{CFG['ntfy_topic']}-feedback"
+        return (f"http, Discord ON, {topic}, method=POST, body=discord on, clear=true; "
+                f"http, Discord OFF, {topic}, method=POST, body=discord off, clear=true")
+
+    @classmethod
+    def post(cls, title, msg, frame):
+        hook = CFG.get("discord_webhook")
+        if not hook or frame is None or not cls.on() or not cls.in_hours():
+            return
+        jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
+
+        def send():
+            try:
+                r = requests.post(hook, data={"content": f"**{title}**\n{msg}"},
+                                  files={"file": ("dog.jpg", jpg, "image/jpeg")}, timeout=30)
+                log.info("Discord post: HTTP %s", r.status_code)
+            except Exception as e:
+                log.warning("Discord post failed: %s", e)
+        threading.Thread(target=send, daemon=True).start()
+
+
 def frames(url, fps):
     cmd = [CFG["ffmpeg"], "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
            "-timeout", "10000000", "-i", url, "-vf", f"fps={fps},scale={W}:{H}",
@@ -117,6 +174,12 @@ class Cam:
         self.spot = None                       # mapped spot the PTZ is parked at (ceiling cam)
         self.moving = False
         self.moved_t = 0.0
+        self.clip_buf = None                   # deque of (t, frame): recent frames, for the door-trip photo
+
+    def frame_near(self, t):
+        with self.lock:
+            buf = list(self.clip_buf or [])
+        return min(buf, key=lambda b: abs(b[0] - t))[1] if buf else self.frame
 
     def fresh_frame(self):
         t0 = time.time()
@@ -140,6 +203,11 @@ class Cam:
 
     def process(self, frame):
         now = time.time()
+        if self.clip_buf is not None:
+            with self.lock:
+                self.clip_buf.append((now, cv2.resize(frame, (960, 540))))
+                while now - self.clip_buf[0][0] > 20:
+                    self.clip_buf.popleft()
         with yolo_lock:
             r = yolo(frame, classes=[PERSON, CAT, DOG, SHEEP], conf=0.3, verbose=False)[0]
         cls, conf, xyxy = r.boxes.cls.tolist(), r.boxes.conf.tolist(), r.boxes.xyxyn.tolist()
@@ -285,15 +353,33 @@ class Tracker:
         self.flex._prev_flap = None
         now = time.time()
         if abs(off[0]) > 120 and now - self.reaim_t > 120 and not self.flex.seen_recently(60):
-            self.reaim_t = now                       # well off: turn back toward the door a little
-            try:
-                import ptzctl
-                if self.flex_ptz is None:
-                    self.flex_ptz = ptzctl.Ptz(self.flex.url, self.flex.fresh_frame)
-                log.info("flex cam %dpx off the door view - turning back", off[0])
-                self.flex_ptz.move(-np.sign(off[0]) * 1.0, 0, min(1.0, abs(off[0]) / 300))
-            except Exception as e:
-                log.warning("flex re-aim failed: %s", e)
+            self.reaim_t = now
+            self.reaim(mode, off[0])
+
+    def reaim(self, mode, dx):
+        """Nudge the flex cam back toward its reference view (dog door + living room) in small steps.
+        Only ever moves toward that view; a nudge that makes things worse or loses the view is undone."""
+        import ptzctl
+        try:
+            if self.flex_ptz is None:
+                self.flex_ptz = ptzctl.Ptz(self.flex.url, self.flex.fresh_frame)
+            ref = self.view_feats[mode]
+            log.info("flex cam %dpx off the door view - nudging back", dx)
+            for _ in range(4):
+                d = -np.sign(dx)
+                s = min(0.25, abs(dx) / 800)     # ~0.2 s turns this cam ~160 px; stay well short
+                self.flex_ptz.move(d, 0, s)
+                new = ptzctl.offset(ptzctl.features(self.flex.fresh_frame()), ref)
+                if new is None or abs(new[0]) >= abs(dx):
+                    self.flex_ptz.move(-d, 0, s)  # worse or lost: put it back and stop
+                    log.info("flex nudge did not help (%s) - undone", None if new is None else int(new[0]))
+                    return
+                dx = new[0]
+                if abs(dx) < 60:
+                    break
+            log.info("flex cam now %dpx off the door view", dx)
+        except Exception as e:
+            log.warning("flex re-aim failed: %s", e)
 
     # --- outdoor ---------------------------------------------------------------------
     def door_events(self, now):
@@ -322,14 +408,14 @@ class Tracker:
         else:
             direction = "in" if self.outside else "out"
         log.info("door event: %s (flap %d frames, room-side %d)", direction, len(flap_t), len(room_t))
-        self.went(direction, flap_t[0], self.flex.snap)
+        self.went(direction, flap_t[0], self.flex.snap, self.flex.frame_near(float(np.median(flap_t))))
 
     def outdoor_cam(self, now):
         """Flex cam on the outdoor facing the door: seeing her there means she is out."""
         if not self.outside and self.pending_out is None and self.flex.seen_recently(5):
-            self.went("out", self.flex.seen_t, self.flex.snap)
+            self.went("out", self.flex.seen_t, self.flex.snap, self.flex.snap)
         if self.outside and (now - self.flex.seen_t > IN_GONE_S or self.room.seen_t > self.flex.seen_t + 5):
-            self.went("in", self.flex.seen_t, None)
+            self.went("in", self.flex.seen_t, None, self.flex.snap)
 
     def save(self):
         try:
@@ -337,14 +423,17 @@ class Tracker:
         except Exception as e:
             log.warning("state save failed: %s", e)
 
-    def went(self, direction, t, snap):
+    def went(self, direction, t, snap, pic=None):
+        """pic = flex cam photo of the trip, for Discord (None when only the room cam saw it)."""
         if direction == "out" and not self.outside:
-            self.pending_out = (t, snap)
+            self.pending_out = (t, snap, pic)
         elif direction == "in" and self.outside:
             self.outside = False
             self.save()
-            notify("Dog came back inside", f"Out on the outdoor for {dur(max(0, t - self.out_t))}",
-                   self.room.snap if self.room.seen_recently(30) else None, tags="dog,house")
+            msg = f"Out on the outdoor for {dur(max(0, t - self.out_t))}"
+            notify("Dog came back inside", msg, self.room.snap if self.room.seen_recently(30) else None,
+                   tags="dog,house")
+            Discord.post("Dog came back inside", msg, pic)
         elif direction == "in" and self.pending_out:
             log.info("quick peek outside - not reported")
             self.pending_out = None
@@ -352,7 +441,7 @@ class Tracker:
     def confirm_out(self, now):
         if not self.pending_out or now - self.pending_out[0] < OUT_CONFIRM_S:
             return
-        t, snap = self.pending_out
+        t, snap, pic = self.pending_out
         self.pending_out = None
         if self.room.seen_t > t + 3:
             log.info("out event cancelled - seen inside afterwards")
@@ -363,12 +452,12 @@ class Tracker:
         self.outside, self.out_t = True, t
         self.save()
         if self.wake and t - self.wake["t"] < 300:
-            notify("Dog woke up and went out", f"Onto the outdoor after a {dur(self.wake['dur'])} nap", snap,
-                   tags="dog,sunny")
+            title, msg = "Dog woke up and went out", f"Onto the outdoor after a {dur(self.wake['dur'])} nap"
             self.wake = None
         else:
-            notify("Dog went out on the outdoor", time.strftime("At %I:%M %p", time.localtime(t)), snap,
-                   tags="dog,sunny")
+            title, msg = "Dog went out on the outdoor", time.strftime("At %I:%M %p", time.localtime(t))
+        notify(title, msg, snap, tags="dog,sunny")
+        Discord.post(title, msg, pic)
 
     def back_in_without_door(self, now):
         if self.outside and self.mode != "outdoor" and self.room.seen_t > self.out_t + OUT_CONFIRM_S + 5:
@@ -618,7 +707,11 @@ class FalseAlarms:
                     for line in r.iter_lines():
                         ev = json.loads(line) if line else {}
                         if ev.get("event") == "message":
-                            cls.mark(ev.get("message", "").strip())
+                            m = ev.get("message", "").strip()
+                            if m.lower() in ("discord on", "discord off"):
+                                Discord.set(m.lower().endswith("on"))
+                            else:
+                                cls.mark(m)
             except Exception as e:
                 log.info("feedback listener reconnecting: %s", e)
             time.sleep(10)
@@ -703,8 +796,11 @@ class Patrol:
                 else:
                     self.ptz.at = None             # lost: re-home and try again
                     self.ptz.goto(s["tilt"], s["steps"], self.refs[name])
-            seen = seen or name
+        except Exception:
+            self.ptz.at = None                     # a move failed mid-way: position unknown, re-home next time
+            raise
         finally:
+            seen = seen or name                    # a failed move must not leave the place unnamed
             with cam.lock:
                 cam.spot, cam.area = seen, seen
                 cam.moving, cam.moved_t = False, time.time()
@@ -741,8 +837,11 @@ class Patrol:
 
 
 if __name__ == "__main__":
+    import faulthandler
+    faulthandler.enable(open(HERE / "crash.log", "a"), all_threads=True)   # native crashes leave a trace
     log.info("starting")
     room, flex = Cam(CFG["cameras"][0]), Cam(CFG["cameras"][1])
+    flex.clip_buf = deque()
     for cam in (room, flex):
         threading.Thread(target=cam.run, name=cam.name, daemon=True).start()
         threading.Thread(target=MessWatch(cam).run, name=cam.name + " mess", daemon=True).start()
