@@ -307,6 +307,14 @@ class Tracker:
 
     # --- where is the flex cam pointed -------------------------------------------------
     def check_view(self):
+        fixed = CFG.get("flex_fixed_view")   # user pinned the placement: never auto-switch or alert
+        if fixed:
+            if self.mode != fixed:
+                log.info("flex view fixed -> %s (config flex_fixed_view)", fixed)
+                self.flex.flap = CFG["views"].get(fixed, {}).get("flap")
+                self.flex.area = CFG["views"].get(fixed, {}).get("area", "outdoor")
+                self.mode = fixed
+            return
         with self.flex.lock:
             frame = self.flex.frame
         if frame is None:
@@ -320,17 +328,21 @@ class Tracker:
         import ptzctl
         cur_f = ptzctl.features(frame)
         offs = {k: ptzctl.offset(cur_f, f) for k, f in self.view_feats.items()}
-        offs = {k: o for k, o in offs.items() if o is not None and abs(o[0]) < 280}
-        if offs:
+        offs = {k: o for k, o in offs.items() if o is not None}
+        if offs:                               # any solid feature match = still that view, however re-aimed
             mode = min(offs, key=lambda k: abs(offs[k][0]))
-            self.adjust_flap(mode, offs[mode])
+            if abs(offs[mode][0]) < 280:
+                self.adjust_flap(mode, offs[mode])
+        elif best and scores[best] > 0.15:
+            mode = self.mode or best           # weak/ambiguous evidence (lighting, glare, Dog close): keep current
         if self.mode and mode != self.mode:
             flap = any(r[0] > time.time() - 60 and r[1] > FLAP_MOTION for r in list(self.flex.door_log))
-            if self.flex.seen_recently(30) or flap:
+            dark = float(frame.mean()) < 25    # cam just switched on / IR / lens covered
+            if self.flex.seen_recently(30) or flap or dark:
                 self.view_cand = None          # she is blocking the lens / using the door, not a camera move
                 return
             self.view_cand, self.view_n = mode, (self.view_n + 1 if self.view_cand == mode else 1)
-            if self.view_n < 3:                # must look moved on 3 checks in a row (~90s)
+            if self.view_n < 20:               # must look moved on 20 checks in a row (~10 min)
                 return
         if mode != self.mode:
             log.info("flex view -> %s (scores %s)", mode, {k: round(v, 2) for k, v in scores.items()})
@@ -352,7 +364,7 @@ class Tracker:
         self.flex.flap = {"box": box, "room_x": min(max(base["room_x"] - dx, 0.3), 0.95)}
         self.flex._prev_flap = None
         now = time.time()
-        if abs(off[0]) > 120 and now - self.reaim_t > 120 and not self.flex.seen_recently(60):
+        if False and abs(off[0]) > 120 and now - self.reaim_t > 120 and not self.flex.seen_recently(60):
             self.reaim_t = now
             self.reaim(mode, off[0])
 
