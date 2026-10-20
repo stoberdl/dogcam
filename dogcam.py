@@ -62,6 +62,24 @@ def notify(title, msg, frame=None, priority=3, tags="dog", actions=None):
     threading.Thread(target=send, daemon=True).start()
 
 
+class PersonMute:
+    """'That's me' button on person alerts: no person alerts from any cam for the next 2 hours."""
+    until = 0.0
+    HOURS = 2
+
+    @classmethod
+    def action(cls):
+        return (f"http, That's me, https://ntfy.sh/{CFG['ntfy_topic']}-feedback, "
+                f"method=POST, body=person me, clear=true")
+
+    @classmethod
+    def pause(cls):
+        cls.until = time.time() + cls.HOURS * 3600
+        log.info("person alerts paused for %dh ('That's me')", cls.HOURS)
+        notify("Got it, that's you", f"No person alerts until {time.strftime('%I:%M %p', time.localtime(cls.until))}",
+               priority=1, tags="ok_hand")
+
+
 class Discord:
     """Outdoor in/out alerts (title + flex cam photo) to a Discord webhook, only during set hours, with an on/off toggle."""
     FILE = HERE / "discord.json"               # {"on": bool}
@@ -188,6 +206,7 @@ class Cam:
         self.person_t = 0.0
         self.person_hits = deque(maxlen=6)
         self.person_alert_t = 0.0
+        self.person_snap, self.person_snap_t, self.person_snap_p = None, 0.0, 0.0
         self.box = None                        # last confirmed box, normalised xyxy
         self.track = deque()                   # (t, cx, cy) confirmed sightings, for naps
         self.boxes = deque()                   # (t, box) raw sightings, for "was she on this spot"
@@ -248,18 +267,26 @@ class Cam:
             people = [(p, b) for c, p, b in zip(cls, conf, xyxy) if c == PERSON and p >= 0.5]
             if people:
                 self.person_t = now
-            self.person_hits.append(any(p >= 0.6 for p, _ in people))
-            # A person on camera -> phone only (never Discord). 3 of the last 6 frames, then quiet 10 min.
-            if sum(self.person_hits) >= 3 and now - self.person_alert_t > 600:
-                self.person_alert_t = now
-                self.person_hits.clear()
+            strong = max((p for p, _ in people if p >= 0.6), default=0)
+            self.person_hits.append(strong > 0)
+            if strong and (now - self.person_snap_t > 15 or strong >= self.person_snap_p):
+                # keep the clearest frame of them, so the alert photo actually shows the person
                 pic = frame.copy()
                 for _, b in people:
                     x1, y1, x2, y2 = (int(v) for v in np.array(b) * [W, H, W, H])
                     cv2.rectangle(pic, (x1, y1), (x2, y2), (0, 0, 255), 3)
-                log.info("person seen on %s (conf %s)", self.name, [round(p, 2) for p, _ in people])
-                notify("Person on camera", f"{self.name}: someone is in view ({self.area})", pic,
-                       priority=4, tags="bust_in_silhouette")
+                self.person_snap, self.person_snap_t, self.person_snap_p = pic, now, strong
+            # A person on camera -> phone only (never Discord). 3 of the last 6 frames, then quiet 10 min.
+            if sum(self.person_hits) >= 3 and now - self.person_alert_t > 600:
+                self.person_alert_t = now
+                self.person_hits.clear()
+                if now < PersonMute.until:
+                    log.info("person seen on %s - not sent, 'That's me' pause active", self.name)
+                else:
+                    log.info("person seen on %s (best conf %.2f)", self.name, self.person_snap_p)
+                    notify("Person on camera", f"{self.name}: someone is in view ({self.area})",
+                           self.person_snap, priority=4, tags="bust_in_silhouette", actions=PersonMute.action())
+                self.person_snap_p = 0.0
             if best:
                 self.raw_t = now
                 self.boxes.append((now, best[1], self.spot))
@@ -784,6 +811,8 @@ class FalseAlarms:
                             m = ev.get("message", "").strip()
                             if m.lower() in ("discord on", "discord off"):
                                 Discord.set(m.lower().endswith("on"))
+                            elif m.lower() == "person me":
+                                PersonMute.pause()
                             else:
                                 cls.mark(m)
             except Exception as e:
