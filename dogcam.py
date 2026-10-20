@@ -73,7 +73,7 @@ class Discord:
 
     @classmethod
     def hours_text(cls):
-        return ", ".join(f"{cls._h(a)}-{cls._h(b)}" for a, b in cls.WINDOWS)
+        return ", ".join(f"{cls._h(a)}-{cls._h(b)}" for a, b in cls.WINDOWS) + " (12-1PM only on the outdoor view)"
 
     @classmethod
     def in_hours(cls):
@@ -102,11 +102,33 @@ class Discord:
         return (f"http, Discord ON, {topic}, method=POST, body=discord on, clear=true; "
                 f"http, Discord OFF, {topic}, method=POST, body=discord off, clear=true")
 
+    _outdoor_ref = None
+
+    @classmethod
+    def on_outdoor_view(cls, frame):
+        """True if this flex frame lines up with views/outdoor.jpg (within ~a tenth of the frame)."""
+        import ptzctl
+        try:
+            if cls._outdoor_ref is None:
+                cls._outdoor_ref = ptzctl.features(cv2.imread(str(HERE / "views" / "outdoor.jpg")))
+            off = ptzctl.offset(ptzctl.features(frame), cls._outdoor_ref)
+        except Exception as e:
+            log.warning("outdoor view check failed: %s", e)
+            return False
+        ok = off is not None and abs(off[0]) < 60 and abs(off[1]) < 40
+        log.info("lunch post check: offset %s -> %s", None if off is None else tuple(round(v) for v in off),
+                 "on outdoor view" if ok else "not on view, skipped")
+        return ok
+
     @classmethod
     def post(cls, title, msg, frame):
         hook = CFG.get("discord_webhook")
-        if not hook or frame is None or not cls.on() or not cls.in_hours():
+        if not hook or frame is None or not cls.on():
             return
+        if not cls.in_hours():
+            # Lunch (12-1) is allowed only while the flex cam sits on the saved outdoor view.
+            if time.localtime().tm_hour != 12 or not cls.on_outdoor_view(frame):
+                return
         jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
 
         def send():
@@ -164,6 +186,8 @@ class Cam:
         self.seen_t = 0.0                      # last confirmed sighting (2 of last 4 frames)
         self.raw_t = 0.0                       # last single-frame sighting
         self.person_t = 0.0
+        self.person_hits = deque(maxlen=6)
+        self.person_alert_t = 0.0
         self.box = None                        # last confirmed box, normalised xyxy
         self.track = deque()                   # (t, cx, cy) confirmed sightings, for naps
         self.boxes = deque()                   # (t, box) raw sightings, for "was she on this spot"
@@ -221,8 +245,21 @@ class Cam:
             if not self.parked():
                 self.hits[-1] = False          # blurred / shifting view: don't count sightings
                 return
-            if any(c == PERSON and p >= 0.5 for c, p in zip(cls, conf)):
+            people = [(p, b) for c, p, b in zip(cls, conf, xyxy) if c == PERSON and p >= 0.5]
+            if people:
                 self.person_t = now
+            self.person_hits.append(any(p >= 0.6 for p, _ in people))
+            # A person on camera -> phone only (never Discord). 3 of the last 6 frames, then quiet 10 min.
+            if sum(self.person_hits) >= 3 and now - self.person_alert_t > 600:
+                self.person_alert_t = now
+                self.person_hits.clear()
+                pic = frame.copy()
+                for _, b in people:
+                    x1, y1, x2, y2 = (int(v) for v in np.array(b) * [W, H, W, H])
+                    cv2.rectangle(pic, (x1, y1), (x2, y2), (0, 0, 255), 3)
+                log.info("person seen on %s (conf %s)", self.name, [round(p, 2) for p, _ in people])
+                notify("Person on camera", f"{self.name}: someone is in view ({self.area})", pic,
+                       priority=4, tags="bust_in_silhouette")
             if best:
                 self.raw_t = now
                 self.boxes.append((now, best[1], self.spot))
@@ -314,6 +351,7 @@ class Tracker:
                 self.flex.flap = CFG["views"].get(fixed, {}).get("flap")
                 self.flex.area = CFG["views"].get(fixed, {}).get("area", "outdoor")
                 self.mode = fixed
+            self.hold_fixed(fixed)
             return
         with self.flex.lock:
             frame = self.flex.frame
@@ -352,6 +390,30 @@ class Tracker:
                 notify("Flex cam moved", f"Now treating it as: {self.flex.area}", priority=2, tags="camera")
             self.mode = mode
 
+    def hold_fixed(self, mode):
+        """Pinned view: if the cam has drifted off the saved photo, pan it back.
+        Cautious on purpose (the old door re-aim chased noise): the drift must read the
+        same on 3 checks in a row (~90 s), Dog must not be in view, and at most one
+        correction per 30 min. No match at all = don't touch it."""
+        ref = self.view_feats.get(mode)
+        with self.flex.lock:
+            frame = self.flex.frame
+        if ref is None or frame is None or float(frame.mean()) < 25:
+            return
+        import ptzctl
+        off = ptzctl.offset(ptzctl.features(frame), ref)
+        hist = self.__dict__.setdefault("hold_hist", [])
+        hist.append(None if off is None else off[0])
+        del hist[:-3]
+        if len(hist) < 3 or None in hist or max(hist) - min(hist) > 25:
+            return
+        dx = float(np.median(hist))
+        now = time.time()
+        if abs(dx) > 100 and now - self.reaim_t > 1800 and not self.flex.seen_recently(60):
+            self.reaim_t = now
+            hist.clear()
+            self.reaim(mode, dx)
+
     def adjust_flap(self, mode, off):
         base = CFG["views"].get(mode, {}).get("flap")
         if not base:
@@ -376,7 +438,7 @@ class Tracker:
             if self.flex_ptz is None:
                 self.flex_ptz = ptzctl.Ptz(self.flex.url, self.flex.fresh_frame)
             ref = self.view_feats[mode]
-            log.info("flex cam %dpx off the door view - nudging back", dx)
+            log.info("flex cam %dpx off the %s view - nudging back", dx, mode)
             for _ in range(4):
                 d = -np.sign(dx)
                 s = min(0.25, abs(dx) / 800)     # ~0.2 s turns this cam ~160 px; stay well short
