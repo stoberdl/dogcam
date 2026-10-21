@@ -91,7 +91,7 @@ class Discord:
 
     @classmethod
     def hours_text(cls):
-        return ", ".join(f"{cls._h(a)}-{cls._h(b)}" for a, b in cls.WINDOWS) + " (12-1PM only on the outdoor view)"
+        return "any time, outdoor cam photos only"
 
     @classmethod
     def in_hours(cls):
@@ -143,10 +143,10 @@ class Discord:
         hook = CFG.get("discord_webhook")
         if not hook or frame is None or not cls.on():
             return
-        if not cls.in_hours():
-            # Lunch (12-1) is allowed only while the flex cam sits on the saved outdoor view.
-            if time.localtime().tm_hour != 12 or not cls.on_outdoor_view(frame):
-                return
+        # Outdoor cam photos only, any time of day; never an indoor shot.
+        if CFG.get("flex_fixed_view") != "outdoor":
+            log.info("Discord: skipped, flex cam is not pinned to the outdoor")
+            return
         jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
 
         def send():
@@ -191,6 +191,59 @@ def edges(frame):
     return cv2.GaussianBlur(cv2.Canny(g, 60, 150), (9, 9), 0).astype(np.float32)
 
 
+def photo_quick(frame, box, conf):
+    """Cheap per-frame score: big, sharp, confident, not cut off by the frame edge."""
+    x1, y1, x2, y2 = box
+    size = min((x2 - x1) * (y2 - y1) / 0.08, 1.0)
+    cut = 0.6 if min(x1, y1) < 0.01 or max(x2, y2) > 0.99 else 1.0
+    px = [int(v) for v in np.array(box) * [W, H, W, H]]
+    crop = frame[px[1]:px[3], px[0]:px[2]]
+    if crop.size == 0:
+        return 0.0
+    g = cv2.cvtColor(cv2.resize(crop, (160, 160)), cv2.COLOR_BGR2GRAY)
+    sharp = min(cv2.Laplacian(g, cv2.CV_64F).var() / 250, 1.0)
+    return (0.25 * conf + 0.3 * size + 0.45 * sharp) * cut
+
+
+def frame_photo(frame, box):
+    """Zoom in a little when she is small: a 16:9 crop around her, never smaller than half the frame."""
+    x1, y1, x2, y2 = (np.array(box) * [W, H, W, H]).tolist()
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    w = min(max((x2 - x1) * 2.6, (y2 - y1) * 2.6 * 16 / 9, W / 2), W)
+    h = w * 9 / 16
+    left = int(min(max(cx - w / 2, 0), W - w))
+    top = int(min(max(cy - h / 2, 0), H - h))
+    out = frame[top:top + int(h), left:left + int(w)]
+    return cv2.resize(out, (W, H), interpolation=cv2.INTER_CUBIC) if out.shape[1] < W else out
+
+
+def best_photo(cams, t0, t1=None):
+    """Clearest shot of Dog from these cams between t0 and t1: sharp/big first, then CLIP
+    prefers her face toward the camera or her lying down. Clean frame (no boxes). None if none."""
+    t1 = t1 or time.time()
+    shots = []
+    for cam in cams:
+        with cam.lock:
+            shots += [(e[1], e[2], e[3], e[4], cam.name) for e in cam.album if t0 <= e[2] <= t1]
+    if not shots:
+        return None
+    shots = sorted(shots, key=lambda e: e[0], reverse=True)[:8]
+    best, best_s, info = None, -1.0, None
+    for q, t, jpg, box, name in shots:
+        frame = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+        try:
+            nice = MessWatch.photo_score(frame_photo(frame, box))
+        except Exception as e:
+            log.warning("photo score failed: %s", e)
+            nice = 0.5
+        score = 0.5 * q + 0.5 * nice
+        if score > best_s:
+            best, best_s = (frame, box), score
+            info = (name, time.strftime("%H:%M:%S", time.localtime(t)), q, nice)
+    log.info("photo: picked %s %s of %d (quick %.2f, looks %.2f)", info[0], info[1], len(shots), info[2], info[3])
+    return frame_photo(*best)
+
+
 class Cam:
     """One RTSP stream: runs YOLO on every sampled frame and keeps what the tracker needs."""
 
@@ -218,6 +271,8 @@ class Cam:
         self.moving = False
         self.moved_t = 0.0
         self.clip_buf = None                   # deque of (t, frame): recent frames, for the door-trip photo
+        self.album = deque()                   # [minute, quick score, t, jpg, box]: best shot of her per minute, 3 h
+        self.album_t = 0.0
 
     def frame_near(self, t):
         with self.lock:
@@ -289,6 +344,9 @@ class Cam:
                 self.person_snap_p = 0.0
             if best:
                 self.raw_t = now
+                if now - self.album_t >= 0.5:
+                    self.album_t = now
+                    self._album_add(now, frame, best)
                 self.boxes.append((now, best[1], self.spot))
                 x1, y1, x2, y2 = (int(v) for v in np.array(best[1]) * [W, H, W, H])
                 self.snap = cv2.rectangle(frame.copy(), (x1, y1), (x2, y2), (0, 200, 255), 3)
@@ -314,6 +372,18 @@ class Cam:
         self.door_log.append((now, motion, room, best is not None, white))
         while self.door_log and now - self.door_log[0][0] > 60:
             self.door_log.popleft()
+
+    def _album_add(self, now, frame, best):
+        q = photo_quick(frame, best[1], best[0])
+        key = int(now // 60)
+        if self.album and self.album[-1][0] == key:
+            if q <= self.album[-1][1]:
+                return
+            self.album.pop()
+        jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes()
+        self.album.append([key, q, now, jpg, best[1]])
+        while self.album and now - self.album[0][2] > 3 * 3600:
+            self.album.popleft()
 
     def seen_recently(self, s):
         return time.time() - self.seen_t < s
@@ -532,9 +602,11 @@ class Tracker:
             self.outside = False
             self.save()
             msg = f"Out on the outdoor for {dur(max(0, t - self.out_t))}"
-            notify("Dog came back inside", msg, self.room.snap if self.room.seen_recently(30) else None,
+            photo = best_photo([self.flex], self.out_t - 10, t + 5) if self.mode == "outdoor" else None
+            notify("Dog came back inside", msg,
+                   photo if photo is not None else (self.room.snap if self.room.seen_recently(30) else None),
                    tags="dog,house")
-            Discord.post("Dog came back inside", msg, pic)
+            Discord.post("Dog came back inside", msg, photo)
         elif direction == "in" and self.pending_out:
             log.info("quick peek outside - not reported")
             self.pending_out = None
@@ -557,8 +629,9 @@ class Tracker:
             self.wake = None
         else:
             title, msg = "Dog went out on the outdoor", time.strftime("At %I:%M %p", time.localtime(t))
-        notify(title, msg, snap, tags="dog,sunny")
-        Discord.post(title, msg, pic)
+        photo = best_photo([self.flex], t - 10, now) if self.mode == "outdoor" else None
+        notify(title, msg, photo if photo is not None else snap, tags="dog,sunny")
+        Discord.post(title, msg, photo)
 
     def back_in_without_door(self, now):
         if self.outside and self.mode != "outdoor" and self.room.seen_t > self.out_t + OUT_CONFIRM_S + 5:
@@ -579,8 +652,10 @@ class Tracker:
                 if np.percentile(np.linalg.norm(xy - pos, axis=1), 90) > 0.06:
                     continue
                 self.nap = {"cam": cam, "start": pts[0][0], "pos": pos}
+                photo = best_photo([cam], pts[0][0], now)
                 notify("Dog is napping", f"In the {cam.area} since "
-                       + time.strftime("%I:%M %p", time.localtime(pts[0][0])), cam.snap, priority=2,
+                       + time.strftime("%I:%M %p", time.localtime(pts[0][0])),
+                       photo if photo is not None else cam.snap, priority=2,
                        tags="dog,zzz")
                 return
         else:
@@ -602,9 +677,13 @@ class Tracker:
         nap = f"after a {dur(w['dur'])} nap"
         here = [c for c in self.cams if c.seen_recently(30)]
         if w["cam"] in here:
-            notify("Dog woke up", f"{nap.capitalize()}, still in the {w['cam'].area}", w["cam"].snap, tags="dog")
+            photo = best_photo([w["cam"]], w["t"] - 60, now)
+            notify("Dog woke up", f"{nap.capitalize()}, still in the {w['cam'].area}",
+                   photo if photo is not None else w["cam"].snap, tags="dog")
         elif here:
-            notify("Dog woke up", f"{nap.capitalize()}, now in the {here[0].area}", here[0].snap, tags="dog")
+            photo = best_photo([here[0]], w["t"] - 60, now)
+            notify("Dog woke up", f"{nap.capitalize()}, now in the {here[0].area}",
+                   photo if photo is not None else here[0].snap, tags="dog")
         else:
             notify("Dog woke up and wandered off", f"Left the {w['cam'].area} {nap}", tags="dog")
 
@@ -639,6 +718,33 @@ class MessWatch:
             text /= text.norm(dim=-1, keepdim=True)
         cls.clip = (model.eval(), pre, text, torch)
         log.info("CLIP loaded")
+
+    GOOD = ["a clear photo of a fluffy white dog's face looking at the camera",
+            "a cute white dog lying down relaxing", "a close-up portrait of a happy white dog",
+            "a white dog sitting and looking at the camera"]
+    BAD = ["a blurry photo of a dog", "the back of a dog walking away", "a dog mostly out of frame",
+           "a dark grainy photo", "a photo of a railing with no dog", "a dog's tail and back"]
+    photo_text = None
+
+    @classmethod
+    def photo_score(cls, img_bgr):
+        """0..1: how much this looks like a nice, clear photo of her (face / lying down)."""
+        from PIL import Image
+        cls.warm()
+        with cls.clip_lock:
+            model, pre, _, torch = cls.clip
+            if cls.photo_text is None:
+                import open_clip
+                tok = open_clip.get_tokenizer("ViT-B-32")
+                with torch.no_grad():
+                    t = model.encode_text(tok(cls.GOOD + cls.BAD))
+                cls.photo_text = t / t.norm(dim=-1, keepdim=True)
+            img = pre(Image.fromarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))).unsqueeze(0)
+            with torch.no_grad():
+                f = model.encode_image(img)
+                f /= f.norm(dim=-1, keepdim=True)
+                probs = (100 * f @ cls.photo_text.T).softmax(-1)[0].tolist()
+        return sum(probs[:len(cls.GOOD)])
 
     @classmethod
     def warm(cls):
