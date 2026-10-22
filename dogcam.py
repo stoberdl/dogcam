@@ -256,6 +256,7 @@ class Cam:
         self.hits = deque(maxlen=4)
         self.seen_t = 0.0                      # last confirmed sighting (2 of last 4 frames)
         self.raw_t = 0.0                       # last single-frame sighting
+        self.unseen_watch = 0.0                # seconds of live video since the last sighting (stream gaps don't count)
         self.person_t = 0.0
         self.person_hits = deque(maxlen=6)
         self.person_alert_t = 0.0
@@ -301,6 +302,9 @@ class Cam:
 
     def process(self, frame):
         now = time.time()
+        gap = now - self.frame_t
+        if 0 < gap < 3:                        # a dropped / unplugged stream is not "she's gone"
+            self.unseen_watch += gap
         if self.clip_buf is not None:
             with self.lock:
                 self.clip_buf.append((now, cv2.resize(frame, (960, 540))))
@@ -344,6 +348,7 @@ class Cam:
                 self.person_snap_p = 0.0
             if best:
                 self.raw_t = now
+                self.unseen_watch = 0.0
                 if now - self.album_t >= 0.5:
                     self.album_t = now
                     self._album_add(now, frame, best)
@@ -409,6 +414,7 @@ class Tracker:
         except Exception:
             pass
         self.pending_out = None                # time she seemed to go out, awaiting confirmation
+        self.diag_t = 0.0
         self.door_done_t = 0.0
         self.last_door_t = 0.0
         self.nap = None                        # {"cam", "start", "pos"}
@@ -585,8 +591,23 @@ class Tracker:
         """Flex cam on the outdoor facing the door: seeing her there means she is out."""
         if not self.outside and self.pending_out is None and self.flex.seen_recently(5):
             self.went("out", self.flex.seen_t, self.flex.snap, self.flex.snap)
-        if self.outside and (now - self.flex.seen_t > IN_GONE_S or self.room.seen_t > self.flex.seen_t + 5):
-            self.went("in", self.flex.seen_t, None, self.flex.snap)
+        if not self.outside:
+            return
+        last = max(self.flex.raw_t, self.out_t)
+        # Came in = the inside cam saw her after her last outdoor sighting, or the outdoor cam
+        # has watched IN_GONE_S of live video without a single glimpse of her. Lying still or
+        # half out of frame used to read as "came inside" after 5 min and then "went out" again.
+        if self.room.seen_t > last + 5:
+            log.info("in: the living room cam saw her")
+            self.went("in", last, None, self.flex.snap)
+        elif self.flex.unseen_watch > IN_GONE_S:
+            log.info("in: outdoor cam watched %s without seeing her", dur(self.flex.unseen_watch))
+            self.went("in", last, None, self.flex.snap)
+        elif now - self.diag_t > 300:
+            self.diag_t = now
+            log.info("outdoor: still out, last glimpse %s ago, %s of live video since",
+                     dur(now - self.flex.raw_t) if self.flex.raw_t else "never (restart)",
+                     dur(self.flex.unseen_watch))
 
     def save(self):
         try:
@@ -619,7 +640,7 @@ class Tracker:
         if self.room.seen_t > t + 3:
             log.info("out event cancelled - seen inside afterwards")
             return
-        if self.mode == "outdoor" and now - self.flex.seen_t > 60:
+        if self.mode == "outdoor" and self.flex.raw_t < t + 10:
             log.info("out event cancelled - only a brief visit")
             return
         self.outside, self.out_t = True, t
