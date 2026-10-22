@@ -343,6 +343,8 @@ class Cam:
         self.album = deque()                   # [minute, quick score, t, jpg, box]: best shot of her per minute, 3 h
         self.album_t = 0.0
         self.verdict = None                    # (t, box, ok): last CLIP check, reused for the same spot
+        self.st = dict.fromkeys(["in", "done", "ms", "skipped", "guess", "ok", "rej"], 0)
+        self.st_t = time.time()                # per-minute scan stats go to the log
 
     def frame_near(self, t):
         with self.lock:
@@ -359,15 +361,55 @@ class Cam:
         return not self.moving and time.time() - self.moved_t > 4
 
     def run(self):
+        """A reader thread keeps only the newest frame; the scanner always takes the latest.
+        Scanning used to read the pipe directly, so when YOLO + CLIP fell behind, frames queued
+        up, it scanned stale video and the camera's stream stalled and dropped."""
         while True:
             log.info("%s connecting", self.name)
-            for frame in frames(self.url, self.fps):
+            latest, done, ev = [None], [False], threading.Event()
+
+            def reader():
+                try:
+                    for f in frames(self.url, self.fps):
+                        self.st["in"] += 1
+                        if latest[0] is not None:
+                            self.st["skipped"] += 1
+                        latest[0] = f
+                        ev.set()
+                finally:
+                    done[0] = True
+                    ev.set()
+            threading.Thread(target=reader, name=self.name + " reader", daemon=True).start()
+            while True:
+                ev.wait(5)
+                ev.clear()
+                frame, latest[0] = latest[0], None
+                if frame is None:
+                    if done[0]:
+                        break
+                    continue
+                t0 = time.time()
                 try:
                     self.process(frame)
                 except Exception:
                     log.exception("process")
+                self.st["done"] += 1
+                self.st["ms"] += (time.time() - t0) * 1000
+                self._stats()
             log.info("%s stream dropped, retrying in 10s", self.name)
             time.sleep(10)
+
+    def _stats(self):
+        now = time.time()
+        if now - self.st_t < 60:
+            return
+        st, self.st_t = self.st, now
+        if st["done"]:
+            log.info("%s scan: %d frames in, %d scanned (%.1f/s, %.0f ms each), %d skipped as stale; "
+                     "animal guesses %d, verified Dog %d, rejected %d; unseen %s",
+                     self.name, st["in"], st["done"], st["done"] / 60, st["ms"] / st["done"], st["skipped"],
+                     st["guess"], st["ok"], st["rej"], dur(self.unseen_watch))
+        self.st = dict.fromkeys(st, 0)
 
     def process(self, frame):
         now = time.time()
@@ -390,7 +432,9 @@ class Cam:
             loose = [(p, b) for c, p, b in zip(cls, conf, xyxy) if c in (DOG, CAT, SHEEP) and p >= 0.25]
             best = max(loose, default=None)
             if best:
+                self.st["guess"] += 1
                 best = self._verified(now, frame, best)
+                self.st["ok" if best else "rej"] += 1
         with self.lock:
             self.hits.append(best is not None)
             self.frame, self.frame_t = frame, now
