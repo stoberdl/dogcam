@@ -699,6 +699,7 @@ class MessWatch:
              "a white fluffy dog toy"]
     clip = None
     clip_lock = threading.Lock()
+    last_alert = 0.0                           # one puke alert per 2 h across both cams
 
     def __init__(self, cam):
         self.cam = cam
@@ -783,6 +784,9 @@ class MessWatch:
                 return                         # moving, or someone in view: things are moving / covered
             history = [(t, b) for t, b, s in cam.boxes if s == cam.spot]
             spot = cam.spot
+        if "outdoor" in str(cam.area).lower():
+            self.ref, self.clean, self.cands = None, None, []
+            return
         if spot != self.spot:                  # PTZ parked somewhere else: swap in that spot's floor memory
             self.by_spot[self.spot] = (self.ref, self.clean, self.cands)
             self.ref, self.clean, self.cands = self.by_spot.get(spot, (None, None, []))
@@ -814,7 +818,7 @@ class MessWatch:
             kept.append(c)
         self.cands = kept
 
-        for c in [c for c in self.cands if c["n"] >= 6]:   # ~30 s unchanged with nobody around
+        for c in [c for c in self.cands if c["n"] >= 12]:  # ~60 s unchanged with nobody around
             self.cands.remove(c)
             x, y, w, h = c["box"]
             self.ref[y:y + h, x:x + w] = lab[y:y + h, x:x + w]   # absorb so it is judged once
@@ -833,7 +837,13 @@ class MessWatch:
             before = self.spot_score(self.clean, box)[0] if self.clean is not None else 0.0
             log.info("%s: spot %s mess_p=%.2f (before %.2f) top=%s", cam.name, c["box"], p, before,
                      [(l, round(q, 2)) for q, l in top])
-            if p >= MESS_P and p - before >= 0.15:
+            if top[0][1] not in self.MESS:
+                log.info("%s: spot %s best match is %r, not a mess - ignored", cam.name, c["box"], top[0][1])
+                continue
+            if p >= MESS_P and p - before >= 0.3:
+                if now - MessWatch.last_alert < 2 * 3600:
+                    log.info("%s: spot %s would alert, but one was sent <2 h ago", cam.name, c["box"])
+                    continue
                 sim = FalseAlarms.similarity(sig)
                 if sim > FalseAlarms.MATCH:
                     log.info("%s: spot %s looks like a past false alarm (%.2f) - ignored", cam.name, c["box"], sim)
@@ -841,6 +851,7 @@ class MessWatch:
                 X, Y, BW, BH = box
                 shot = cv2.rectangle(frame.copy(), (X - 20, Y - 20), (X + BW + 20, Y + BH + 20), (0, 0, 255), 4)
                 aid = FalseAlarms.remember(sig, frame[max(0, Y - 40):Y + BH + 40, max(0, X - 40):X + BW + 40])
+                MessWatch.last_alert = now
                 notify("Possible puke on the floor!", f"{cam.area}: looks like {top[0][1]} ({p:.0%})",
                        shot, priority=5, tags="warning,dog", actions=FalseAlarms.action(aid))
 
@@ -1059,5 +1070,15 @@ if __name__ == "__main__":
     threading.Thread(target=FalseAlarms.listen, name="feedback", daemon=True).start()
     tracker = Tracker(room, flex)
     if CFG.get("spots"):
-        threading.Thread(target=Patrol(room, flex, tracker).run, name="patrol", daemon=True).start()
+        def start_patrol():
+            # The ceiling cam is often switched off while the user is home; its ONVIF
+            # connect used to crash the whole program, taking the outdoor cam down too.
+            while True:
+                try:
+                    Patrol(room, flex, tracker).run()
+                    return
+                except Exception as e:
+                    log.warning("patrol unavailable (%s) - retrying in 5 min", str(e)[:80])
+                    time.sleep(300)
+        threading.Thread(target=start_patrol, name="patrol", daemon=True).start()
     tracker.run()
