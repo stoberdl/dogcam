@@ -191,6 +191,15 @@ def edges(frame):
     return cv2.GaussianBlur(cv2.Canny(g, 60, 150), (9, 9), 0).astype(np.float32)
 
 
+def iou_n(a, b):
+    """IoU of two normalised xyxy boxes."""
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / u if u > 0 else 0.0
+
+
 def photo_quick(frame, box, conf):
     """Cheap per-frame score: big, sharp, confident, not cut off by the frame edge."""
     x1, y1, x2, y2 = box
@@ -244,6 +253,65 @@ def best_photo(cams, t0, t1=None):
     return frame_photo(*best)
 
 
+class DogCheck:
+    """Second opinion on a outdoor sighting. YOLO alone kept calling railing, shadows and the
+    dark 'dog' (the photos it picked scored ~0% dog), which made in/out flap. CLIP looks at the
+    crop and has to agree it is a white fluffy dog. Every verdict is saved for auditing."""
+    DOG = ["a fluffy white dog", "a small white dog standing", "a white dog lying down",
+           "a white dog seen at night in infrared", "a dog's head"]
+    NOT = ["a white outdoor railing", "railing bars and sky", "trees and houses in the distance",
+           "an empty outdoor floor", "a shadow on the ground", "a dark night photo with nothing in it",
+           "a person", "a chair", "a plant pot", "a reflection of light", "the sun glare in the sky"]
+    MIN = CFG.get("dog_check_p", 0.5)
+    DIR = HERE / "sightings"
+    text = None
+    save_t = 0.0
+
+    @classmethod
+    def score(cls, frame, box):
+        from PIL import Image
+        x1, y1, x2, y2 = (np.array(box) * [W, H, W, H]).tolist()
+        pw, ph = (x2 - x1) * 0.3, (y2 - y1) * 0.3
+        crop = frame[int(max(0, y1 - ph)):int(min(H, y2 + ph)), int(max(0, x1 - pw)):int(min(W, x2 + pw))]
+        if crop.size == 0:
+            return 0.0
+        MessWatch.warm()
+        with MessWatch.clip_lock:
+            model, pre, _, torch = MessWatch.clip
+            if cls.text is None:
+                import open_clip
+                tok = open_clip.get_tokenizer("ViT-B-32")
+                with torch.no_grad():
+                    t = model.encode_text(tok(cls.DOG + cls.NOT))
+                cls.text = t / t.norm(dim=-1, keepdim=True)
+            img = pre(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))).unsqueeze(0)
+            with torch.no_grad():
+                f = model.encode_image(img)
+                f /= f.norm(dim=-1, keepdim=True)
+                probs = (100 * f @ cls.text.T).softmax(-1)[0].tolist()
+        return sum(probs[:len(cls.DOG)])
+
+    @classmethod
+    def save(cls, frame, box, conf, p, ok, now):
+        if now - cls.save_t < 10:
+            return
+        cls.save_t = now
+        try:
+            d = cls.DIR / time.strftime("%Y-%m-%d", time.localtime(now))
+            d.mkdir(parents=True, exist_ok=True)
+            x1, y1, x2, y2 = (int(v) for v in np.array(box) * [W, H, W, H])
+            pic = cv2.rectangle(cv2.resize(frame, (W, H)).copy(), (x1, y1), (x2, y2),
+                                (0, 200, 0) if ok else (0, 0, 255), 3)
+            name = time.strftime("%H%M%S", time.localtime(now)) + f"_{'dog' if ok else 'reject'}_y{conf:.2f}_c{p:.2f}.jpg"
+            cv2.imwrite(str(d / name), cv2.resize(pic, (960, 540)), [cv2.IMWRITE_JPEG_QUALITY, 80])
+            for old in cls.DIR.iterdir():          # keep 3 days
+                if old.is_dir() and old.name < time.strftime("%Y-%m-%d", time.localtime(now - 3 * 86400)):
+                    import shutil
+                    shutil.rmtree(old, ignore_errors=True)
+        except Exception as e:
+            log.warning("sighting save failed: %s", e)
+
+
 class Cam:
     """One RTSP stream: runs YOLO on every sampled frame and keeps what the tracker needs."""
 
@@ -274,6 +342,7 @@ class Cam:
         self.clip_buf = None                   # deque of (t, frame): recent frames, for the door-trip photo
         self.album = deque()                   # [minute, quick score, t, jpg, box]: best shot of her per minute, 3 h
         self.album_t = 0.0
+        self.verdict = None                    # (t, box, ok): last CLIP check, reused for the same spot
 
     def frame_near(self, t):
         with self.lock:
@@ -317,6 +386,11 @@ class Cam:
         dogs = [(p, b) for c, p, b in zip(cls, conf, xyxy)
                 if (c == DOG and p >= CONF) or (c in (CAT, SHEEP) and p >= 0.6)]
         best = max(dogs, default=None)
+        if "outdoor" in str(self.area).lower():
+            loose = [(p, b) for c, p, b in zip(cls, conf, xyxy) if c in (DOG, CAT, SHEEP) and p >= 0.25]
+            best = max(loose, default=None)
+            if best:
+                best = self._verified(now, frame, best)
         with self.lock:
             self.hits.append(best is not None)
             self.frame, self.frame_t = frame, now
@@ -377,6 +451,24 @@ class Cam:
         self.door_log.append((now, motion, room, best is not None, white))
         while self.door_log and now - self.door_log[0][0] > 60:
             self.door_log.popleft()
+
+    def _verified(self, now, frame, best):
+        """Outdoor only: keep YOLO's sighting only if CLIP agrees it is her."""
+        v = self.verdict
+        if v and now - v[0] < 6 and iou_n(v[1], best[1]) > 0.5:
+            return best if v[2] else None
+        try:
+            p = DogCheck.score(frame, best[1])
+        except Exception as e:
+            log.warning("dog check failed: %s", e)
+            return best
+        ok = p >= DogCheck.MIN
+        self.verdict = (now, best[1], ok)
+        DogCheck.save(frame, best[1], best[0], p, ok, now)
+        if not ok:
+            log.info("%s: YOLO dog %.2f at %s rejected - CLIP says %.0f%% dog", self.name, best[0],
+                     [round(v, 2) for v in best[1]], p * 100)
+        return best if ok else None
 
     def _album_add(self, now, frame, best):
         q = photo_quick(frame, best[1], best[0])
