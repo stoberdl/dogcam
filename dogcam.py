@@ -147,6 +147,19 @@ class Discord:
         if CFG.get("flex_fixed_view") != "outdoor":
             log.info("Discord: skipped, flex cam is not pinned to the outdoor")
             return
+        # Dog only, never a person. The photo was already picked from
+        # shots with no person anywhere in the frame; check the final picture once more,
+        # stricter, and drop the post if anything person-like shows up.
+        try:
+            with yolo_lock:
+                r = yolo(frame, classes=[PERSON], conf=0.15, verbose=False)[0]
+            found = r.boxes.conf.tolist()
+        except Exception as e:
+            log.warning("Discord: person check failed (%s) - not posting", e)
+            return
+        if found:
+            log.info("Discord: skipped, possible person in the photo (conf %.2f)", max(found))
+            return
         jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
 
         def send():
@@ -226,14 +239,16 @@ def frame_photo(frame, box):
     return cv2.resize(out, (W, H), interpolation=cv2.INTER_CUBIC) if out.shape[1] < W else out
 
 
-def best_photo(cams, t0, t1=None):
+def best_photo(cams, t0, t1=None, no_people=False):
     """Clearest shot of Dog from these cams between t0 and t1: sharp/big first, then CLIP
-    prefers her face toward the camera or her lying down. Clean frame (no boxes). None if none."""
+    prefers her face toward the camera or her lying down. Clean frame (no boxes). None if none.
+    no_people: only shots where YOLO saw no person at all in the whole frame (for Discord)."""
     t1 = t1 or time.time()
     shots = []
     for cam in cams:
         with cam.lock:
-            shots += [(e[1], e[2], e[3], e[4], cam.name) for e in cam.album if t0 <= e[2] <= t1]
+            shots += [(e[1], e[2], e[3], e[4], cam.name) for e in cam.album
+                      if t0 <= e[2] <= t1 and not (no_people and e[5])]
     if not shots:
         return None
     shots = sorted(shots, key=lambda e: e[0], reverse=True)[:8]
@@ -354,6 +369,8 @@ class Cam:
     def fresh_frame(self):
         t0 = time.time()
         while self.frame_t <= t0:
+            if time.time() - t0 > 20:          # stream died mid-sweep: don't hang the patrol forever
+                raise RuntimeError(f"{self.name}: no fresh frame for 20s")
             time.sleep(0.1)
         return self.frame
 
@@ -469,7 +486,9 @@ class Cam:
                 self.unseen_watch = 0.0
                 if now - self.album_t >= 0.5:
                     self.album_t = now
-                    self._album_add(now, frame, best)
+                    # any person guess at all, even weak: such shots are never used for Discord
+                    anyone = any(c == PERSON and p >= 0.25 for c, p in zip(cls, conf))
+                    self._album_add(now, frame, best, anyone)
                 self.boxes.append((now, best[1], self.spot))
                 x1, y1, x2, y2 = (int(v) for v in np.array(best[1]) * [W, H, W, H])
                 self.snap = cv2.rectangle(frame.copy(), (x1, y1), (x2, y2), (0, 200, 255), 3)
@@ -514,15 +533,17 @@ class Cam:
                      [round(v, 2) for v in best[1]], p * 100)
         return best if ok else None
 
-    def _album_add(self, now, frame, best):
+    def _album_add(self, now, frame, best, person=False):
         q = photo_quick(frame, best[1], best[0])
         key = int(now // 60)
         if self.album and self.album[-1][0] == key:
-            if q <= self.album[-1][1]:
+            last = self.album[-1]
+            # keep the minute's best shot, but a person-free one beats any shot with a person
+            if (person, -q) >= (last[5], -last[1]):
                 return
             self.album.pop()
         jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes()
-        self.album.append([key, q, now, jpg, best[1]])
+        self.album.append([key, q, now, jpg, best[1], person])
         while self.album and now - self.album[0][2] > 3 * 3600:
             self.album.popleft()
 
@@ -763,7 +784,9 @@ class Tracker:
             notify("Dog came back inside", msg,
                    photo if photo is not None else (self.room.snap if self.room.seen_recently(30) else None),
                    tags="dog,house")
-            Discord.post("Dog came back inside", msg, photo)
+            if self.mode == "outdoor":
+                Discord.post("Dog came back inside", msg,
+                             best_photo([self.flex], self.out_t - 10, t + 5, no_people=True))
         elif direction == "in" and self.pending_out:
             log.info("quick peek outside - not reported")
             self.pending_out = None
@@ -788,7 +811,8 @@ class Tracker:
             title, msg = "Dog went out on the outdoor", time.strftime("At %I:%M %p", time.localtime(t))
         photo = best_photo([self.flex], t - 10, now) if self.mode == "outdoor" else None
         notify(title, msg, photo if photo is not None else snap, tags="dog,sunny")
-        Discord.post(title, msg, photo)
+        if self.mode == "outdoor":
+            Discord.post(title, msg, best_photo([self.flex], t - 10, now, no_people=True))
 
     def back_in_without_door(self, now):
         if self.outside and self.mode != "outdoor" and self.room.seen_t > self.out_t + OUT_CONFIRM_S + 5:
@@ -1134,9 +1158,12 @@ def ptzctl_step():
 
 
 class Patrol:
-    """Ceiling cam: when no camera has seen Dog for a while, visit the mapped spots until she turns up."""
-    AFTER = CFG.get("patrol_after_min", 3) * 60
-    EVERY = CFG.get("patrol_every_min", 10) * 60
+    """Ceiling cam: whenever no camera sees Dog, sweep the whole pan range slowly - step, settle,
+    look - on the near row one way and the far row back, and stop on her when she turns up."""
+    AFTER = CFG.get("patrol_after_min", 1) * 60
+    EVERY = CFG.get("patrol_every_min", 2) * 60     # rest between sweeps that found nothing
+    ROWS = sorted({s["tilt"] for s in CFG["spots"]})
+    MAX_STEPS = 24                                   # safety; the pan stop normally ends a row first
     DWELL = CFG.get("patrol_dwell_s", 8)
 
     def __init__(self, cam, flex, tracker):
@@ -1193,24 +1220,75 @@ class Patrol:
 
     def maybe_patrol(self):
         now = time.time()
-        unseen = now - max(self.cam.seen_t, self.flex.seen_t)
+        unseen = now - max(self.cam.seen_t, self.flex.seen_t, self.flex.raw_t)
         t = self.tracker
         if t.outside or t.pending_out or unseen < self.AFTER or now - self.last < self.EVERY:
             return
-        self.last = now
-        log.info("patrol: nobody has seen her for %s", dur(unseen) if unseen < 86400 else "a while")
-        for s in self.spots:
-            self.go(s["name"])
-            time.sleep(self.DWELL)
-            if self.cam.seen_recently(self.DWELL):
-                log.info("patrol: found her at %s", self.cam.spot)
-                return
-            if self.flex.seen_recently(30) or t.pending_out:
-                log.info("patrol: she turned up on the flex cam")
-                break
-        else:
-            log.info("patrol: not found (bedroom / outdoor corner?)")
+        if now - self.cam.frame_t > 10:
+            return                                   # ceiling cam is off / not streaming
+        log.info("patrol: nobody has seen her for %s - sweeping", dur(unseen) if unseen < 86400 else "a while")
+        found = self.sweep()
+        self.last = time.time()
+        if found:
+            return
+        log.info("patrol: swept everything, not found (bedroom / bathroom?) - next sweep in %s", dur(self.EVERY))
         self.go(self.home)
+
+    def look(self):
+        """Fresh frame after the camera settled: is she in it? (indoor thresholds)"""
+        frame = self.cam.fresh_frame()
+        with yolo_lock:
+            r = yolo(frame, classes=[CAT, DOG, SHEEP], conf=0.3, verbose=False)[0]
+        hits = [(p, b) for c, p, b in zip(r.boxes.cls.tolist(), r.boxes.conf.tolist(), r.boxes.xyxyn.tolist())
+                if (c == DOG and p >= CONF) or (c in (CAT, SHEEP) and p >= 0.5)]
+        return frame, max(hits, default=None)
+
+    def sweep(self):
+        import ptzctl
+        cam, t = self.cam, self.tracker
+        with cam.lock:
+            cam.moving = True
+            cam.track.clear()
+        win = cv2.createHanningWindow((640, 360), cv2.CV_32F)
+        gray = lambda f: cv2.cvtColor(cv2.resize(f, (640, 360)), cv2.COLOR_BGR2GRAY).astype(np.float32)
+        found = None
+        try:
+            self.ptz.home()                          # pan stop + floor-side tilt: a known start
+            tilt_at = 0.0
+            for row, tilt in enumerate(self.ROWS):
+                if tilt > tilt_at:
+                    self.ptz.move(0, -ptzctl.FLOOR, tilt - tilt_at)
+                    tilt_at = tilt
+                direction = 1.0 if row % 2 == 0 else -1.0
+                frame, hit = self.look()
+                for step in range(self.MAX_STEPS):
+                    if hit:
+                        found = (frame, hit)
+                        break
+                    if self.flex.seen_recently(30) or t.pending_out or t.outside:
+                        log.info("patrol: she turned up on the outdoor cam - sweep stopped")
+                        return True
+                    before = gray(frame)
+                    self.ptz.move(direction, 0, ptzctl.STEP_S)
+                    frame, hit = self.look()
+                    (dx, dy), _ = cv2.phaseCorrelate(before, gray(frame), win)
+                    if np.hypot(dx, dy) < 4 and not hit:
+                        break                        # hit the pan stop: end of this row
+                if found:
+                    break
+        except Exception:
+            self.ptz.at = None
+            raise
+        finally:
+            self.ptz.at = None                       # off the mapped grid now; go() re-homes
+            if found:
+                where = self.identify(found[0], self.refs) or "the apartment"
+                log.info("patrol: found her (%.2f) - %s", found[1][0], where)
+                with cam.lock:
+                    cam.spot, cam.area = where, where
+            with cam.lock:
+                cam.moving, cam.moved_t = False, time.time()
+        return found is not None
 
 
 if __name__ == "__main__":
@@ -1218,6 +1296,8 @@ if __name__ == "__main__":
     faulthandler.enable(open(HERE / "crash.log", "a"), all_threads=True)   # native crashes leave a trace
     log.info("starting")
     room, flex = Cam(CFG["cameras"][0]), Cam(CFG["cameras"][1])
+    if CFG.get("flex_fixed_view") == "outdoor":
+        flex.fps = CFG.get("outdoor_fps", 1)   # she takes seconds to leave; 1/s is plenty and frees CPU
     flex.clip_buf = deque()
     for cam in (room, flex):
         threading.Thread(target=cam.run, name=cam.name, daemon=True).start()
