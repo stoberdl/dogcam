@@ -141,31 +141,37 @@ class Discord:
     @classmethod
     def post(cls, title, msg, frame):
         hook = CFG.get("discord_webhook")
-        if not hook or frame is None or not cls.on():
+        if not hook or not cls.on():
             return
         # Outdoor cam photos only, any time of day; never an indoor shot.
         if CFG.get("flex_fixed_view") != "outdoor":
             log.info("Discord: skipped, flex cam is not pinned to the outdoor")
             return
-        # Dog only, never a person. The photo was already picked from
-        # shots with no person anywhere in the frame; check the final picture once more,
-        # stricter, and drop the post if anything person-like shows up.
-        try:
-            with yolo_lock:
-                r = yolo(frame, classes=[PERSON], conf=0.15, verbose=False)[0]
-            found = r.boxes.conf.tolist()
-        except Exception as e:
-            log.warning("Discord: person check failed (%s) - not posting", e)
-            return
-        if found:
-            log.info("Discord: skipped, possible person in the photo (conf %.2f)", max(found))
-            return
-        jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
+        jpg = None
+        if frame is None:
+            # no new person-free shot this trip: words only, never a repeat of the last photo
+            log.info("Discord: no new photo, posting text only")
+        else:
+            # Dog only, never a person. The photo was already picked from
+            # shots with no person anywhere in the frame; check the final picture once more,
+            # stricter, and drop the post if anything person-like shows up.
+            try:
+                with yolo_lock:
+                    r = yolo(frame, classes=[PERSON], conf=0.15, verbose=False)[0]
+                found = r.boxes.conf.tolist()
+            except Exception as e:
+                log.warning("Discord: person check failed (%s) - not posting", e)
+                return
+            if found:
+                log.info("Discord: skipped, possible person in the photo (conf %.2f)", max(found))
+                return
+            jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
 
         def send():
             try:
                 r = requests.post(hook, data={"content": f"**{title}**\n{msg}"},
-                                  files={"file": ("dog.jpg", jpg, "image/jpeg")}, timeout=30)
+                                  files={"file": ("dog.jpg", jpg, "image/jpeg")} if jpg else None,
+                                  timeout=30)
                 log.info("Discord post: HTTP %s", r.status_code)
             except Exception as e:
                 log.warning("Discord post failed: %s", e)
@@ -239,16 +245,23 @@ def frame_photo(frame, box):
     return cv2.resize(out, (W, H), interpolation=cv2.INTER_CUBIC) if out.shape[1] < W else out
 
 
-def best_photo(cams, t0, t1=None, no_people=False):
+def best_photo(cams, t0, t1=None, no_people=False, used=None):
     """Clearest shot of Dog from these cams between t0 and t1: sharp/big first, then CLIP
     prefers her face toward the camera or her lying down. Clean frame (no boxes). None if none.
-    no_people: only shots where YOLO saw no person at all in the whole frame (for Discord)."""
+    no_people: only shots where YOLO saw no person at all in the whole frame (for Discord).
+    used: times of shots already sent for this trip. Those exact shots are never sent again
+    (so "came back inside" never repeats the "went out" photo); shots a minute or more away
+    from them are preferred, but on a short trip a different shot from the same minute is
+    still better than no photo. The pick is added to used."""
     t1 = t1 or time.time()
     shots = []
     for cam in cams:
         with cam.lock:
             shots += [(e[1], e[2], e[3], e[4], cam.name) for e in cam.album
-                      if t0 <= e[2] <= t1 and not (no_people and e[5])]
+                      if t0 <= e[2] <= t1 and not (no_people and e[5])
+                      and not any(abs(e[2] - u) < 2 for u in (used or ()))]
+    far = [s for s in shots if not any(abs(s[1] - u) < 60 for u in (used or ()))]
+    shots = far or shots
     if not shots:
         return None
     shots = sorted(shots, key=lambda e: e[0], reverse=True)[:8]
@@ -264,7 +277,10 @@ def best_photo(cams, t0, t1=None, no_people=False):
         if score > best_s:
             best, best_s = (frame, box), score
             info = (name, time.strftime("%H:%M:%S", time.localtime(t)), q, nice)
+            best_t = t
     log.info("photo: picked %s %s of %d (quick %.2f, looks %.2f)", info[0], info[1], len(shots), info[2], info[3])
+    if used is not None:
+        used.append(best_t)
     return frame_photo(*best)
 
 
@@ -355,9 +371,10 @@ class Cam:
         self.moving = False
         self.moved_t = 0.0
         self.clip_buf = None                   # deque of (t, frame): recent frames, for the door-trip photo
-        self.album = deque()                   # [minute, quick score, t, jpg, box]: best shot of her per minute, 3 h
+        self.album = deque()                   # [20 s slot, quick score, t, jpg, box, person]: best shot of her per 20 s, 3 h
         self.album_t = 0.0
         self.verdict = None                    # (t, box, ok): last CLIP check, reused for the same spot
+        self.pverdict, self.pverdict_log = None, 0.0  # (t, box, dog score): last CLIP check of a "person"
         self.st = dict.fromkeys(["in", "done", "ms", "skipped", "guess", "ok", "rej"], 0)
         self.st_t = time.time()                # per-minute scan stats go to the log
 
@@ -452,13 +469,18 @@ class Cam:
                 self.st["guess"] += 1
                 best = self._verified(now, frame, best)
                 self.st["ok" if best else "rej"] += 1
+        dog_people = self._dog_people(now, frame, cls, conf, xyxy)
+        if dog_people and best is None and "outdoor" in str(self.area).lower():
+            best = max(dog_people)
+            self.st["ok"] += 1
         with self.lock:
             self.hits.append(best is not None)
             self.frame, self.frame_t = frame, now
             if not self.parked():
                 self.hits[-1] = False          # blurred / shifting view: don't count sightings
                 return
-            people = [(p, b) for c, p, b in zip(cls, conf, xyxy) if c == PERSON and p >= 0.5]
+            people = [(p, b) for c, p, b in zip(cls, conf, xyxy)
+                      if c == PERSON and p >= 0.5 and (p, b) not in dog_people]
             if people:
                 self.person_t = now
             strong = max((p for p, _ in people if p >= 0.6), default=0)
@@ -515,6 +537,30 @@ class Cam:
         while self.door_log and now - self.door_log[0][0] > 60:
             self.door_log.popleft()
 
+    def _dog_people(self, now, frame, cls, conf, xyxy):
+        """YOLO 'person' boxes (>= 0.5) that CLIP is sure (>= 0.8) are really Dog."""
+        out = []
+        for c, p, b in zip(cls, conf, xyxy):
+            if c != PERSON or p < 0.5:
+                continue
+            v = self.pverdict
+            if v and now - v[0] < 6 and iou_n(v[1], b) > 0.5:
+                dog = v[2]
+            else:
+                try:
+                    dog = DogCheck.score(frame, b)
+                except Exception as e:
+                    log.warning("person dog check failed: %s", e)
+                    continue                  # can't tell: treat it as a person
+                self.pverdict = (now, b, dog)
+                if dog >= 0.8 and now - self.pverdict_log > 60:
+                    self.pverdict_log = now
+                    log.info("%s: YOLO person %.2f is Dog up close (CLIP %.0f%% dog) - no person alert",
+                             self.name, p, dog * 100)
+            if dog >= 0.8:
+                out.append((p, b))
+        return out
+
     def _verified(self, now, frame, best):
         """Outdoor only: keep YOLO's sighting only if CLIP agrees it is her."""
         v = self.verdict
@@ -535,7 +581,7 @@ class Cam:
 
     def _album_add(self, now, frame, best, person=False):
         q = photo_quick(frame, best[1], best[0])
-        key = int(now // 60)
+        key = int(now // 20)  # best shot per 20 s, so short trips still have a few to choose from
         if self.album and self.album[-1][0] == key:
             last = self.album[-1]
             # keep the minute's best shot, but a person-free one beats any shot with a person
@@ -563,10 +609,12 @@ class Tracker:
         self.flex_ptz, self.reaim_t = None, 0.0
         self.mode = None                       # flex placement: door_inside / outdoor / ...
         self.outside, self.out_t = False, 0.0
+        self.sent = {"phone": [], "discord": []}  # shot times already sent this outdoor trip
         try:
             st = json.loads(STATE.read_text())
             if time.time() - st["out_t"] < 6 * 3600:
                 self.outside, self.out_t = st["outside"], st["out_t"]
+                self.sent = st.get("sent", self.sent)
                 log.info("restored: outside=%s since %s", self.outside, time.strftime("%H:%M", time.localtime(self.out_t)))
         except Exception:
             pass
@@ -768,7 +816,7 @@ class Tracker:
 
     def save(self):
         try:
-            STATE.write_text(json.dumps({"outside": self.outside, "out_t": self.out_t}))
+            STATE.write_text(json.dumps({"outside": self.outside, "out_t": self.out_t, "sent": self.sent}))
         except Exception as e:
             log.warning("state save failed: %s", e)
 
@@ -778,15 +826,19 @@ class Tracker:
             self.pending_out = (t, snap, pic)
         elif direction == "in" and self.outside:
             self.outside = False
-            self.save()
-            msg = f"Out on the outdoor for {dur(max(0, t - self.out_t))}"
-            photo = best_photo([self.flex], self.out_t - 10, t + 5) if self.mode == "outdoor" else None
+            msg = (f"Out on the outdoor for {dur(max(0, t - self.out_t))}, last seen outside "
+                   f"at {time.strftime('%I:%M %p', time.localtime(t)).lstrip('0')}")
+            photo = best_photo([self.flex], self.out_t - 10, t + 5,
+                               used=self.sent["phone"]) if self.mode == "outdoor" else None
             notify("Dog came back inside", msg,
                    photo if photo is not None else (self.room.snap if self.room.seen_recently(30) else None),
                    tags="dog,house")
             if self.mode == "outdoor":
                 Discord.post("Dog came back inside", msg,
-                             best_photo([self.flex], self.out_t - 10, t + 5, no_people=True))
+                             best_photo([self.flex], self.out_t - 10, t + 5, no_people=True,
+                                        used=self.sent["discord"]))
+            self.sent = {"phone": [], "discord": []}
+            self.save()
         elif direction == "in" and self.pending_out:
             log.info("quick peek outside - not reported")
             self.pending_out = None
@@ -803,16 +855,19 @@ class Tracker:
             log.info("out event cancelled - only a brief visit")
             return
         self.outside, self.out_t = True, t
+        self.sent = {"phone": [], "discord": []}
         self.save()
         if self.wake and t - self.wake["t"] < 300:
             title, msg = "Dog woke up and went out", f"Onto the outdoor after a {dur(self.wake['dur'])} nap"
             self.wake = None
         else:
             title, msg = "Dog went out on the outdoor", time.strftime("At %I:%M %p", time.localtime(t))
-        photo = best_photo([self.flex], t - 10, now) if self.mode == "outdoor" else None
+        photo = best_photo([self.flex], t - 10, now, used=self.sent["phone"]) if self.mode == "outdoor" else None
         notify(title, msg, photo if photo is not None else snap, tags="dog,sunny")
         if self.mode == "outdoor":
-            Discord.post(title, msg, best_photo([self.flex], t - 10, now, no_people=True))
+            Discord.post(title, msg, best_photo([self.flex], t - 10, now, no_people=True,
+                                                used=self.sent["discord"]))
+        self.save()
 
     def back_in_without_door(self, now):
         if self.outside and self.mode != "outdoor" and self.room.seen_t > self.out_t + OUT_CONFIRM_S + 5:
