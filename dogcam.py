@@ -24,6 +24,8 @@ W, H = 1280, 720                                   # analysis resolution
 CONF = CFG.get("min_conf", 0.45)
 NAP_S = CFG.get("nap_min", 15) * 60                # still this long = napping
 OUT_CONFIRM_S = CFG.get("out_confirm_s", 90)       # quick peeks outside are not reported
+OUT_PHOTO_WAIT_S = CFG.get("out_photo_wait_s", 90)  # after that, wait up to this long for a shot showing her face
+GOOD_FACE = CFG.get("good_face", 0.3)              # face score that counts as a good photo
 IN_GONE_S = CFG.get("in_gone_s", 300)              # outdoor cam empty this long = she came in
 FLAP_MOTION = CFG.get("flap_motion", 8.0)          # mean pixel change in the flap = flap moving
 MESS_P = CFG.get("mess_p", 0.55)                   # CLIP probability needed for a mess alert
@@ -42,6 +44,22 @@ yolo_lock = threading.Lock()
 def dur(s):
     m = int(s // 60)
     return f"{m // 60}h {m % 60}m" if m >= 60 else f"{m}m"
+
+
+def for_how_long(s):
+    """Duration for a message: "under a minute" instead of "0m"."""
+    return "under a minute" if s < 60 else dur(s)
+
+
+def clock(t):
+    return time.strftime("%I:%M %p", time.localtime(t)).lstrip("0")
+
+
+def place(area):
+    """'on the outdoor' / 'in the kitchen' - patrol names like 'the apartment' already have 'the'."""
+    a = str(area).strip()
+    a = a[4:] if a.lower().startswith("the ") else a
+    return f"on the {a}" if "outdoor" in a.lower() else f"in the {a}"
 
 
 def notify(title, msg, frame=None, priority=3, tags="dog", actions=None):
@@ -183,7 +201,7 @@ def frames(url, fps):
            "-timeout", "10000000", "-i", url, "-vf", f"fps={fps},scale={W}:{H}",
            "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                         creationflags=subprocess.CREATE_NO_WINDOW)
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     size = W * H * 3
     last = [time.time()]
 
@@ -245,9 +263,20 @@ def frame_photo(frame, box):
     return cv2.resize(out, (W, H), interpolation=cv2.INTER_CUBIC) if out.shape[1] < W else out
 
 
-def best_photo(cams, t0, t1=None, no_people=False, used=None):
-    """Clearest shot of Dog from these cams between t0 and t1: sharp/big first, then CLIP
-    prefers her face toward the camera or her lying down. Clean frame (no boxes). None if none.
+def dog_crop(frame, box):
+    """Just her, with a small margin."""
+    x1, y1, x2, y2 = (np.array(box) * [W, H, W, H]).tolist()
+    pw, ph = (x2 - x1) * 0.15, (y2 - y1) * 0.15
+    return frame[int(max(0, y1 - ph)):int(min(H, y2 + ph)), int(max(0, x1 - pw)):int(min(W, x2 + pw))]
+
+
+_looks = {}                                    # (cam, shot time) -> face score; shots don't change
+
+
+def best_photo(cams, t0, t1=None, no_people=False, used=None, min_face=0.0):
+    """Best shot of Dog from these cams between t0 and t1: her face (or her lying down with
+    her head in view) matters most, then big and sharp. Clean frame (no boxes). None if none,
+    or if min_face is set and no shot shows her face that well.
     no_people: only shots where YOLO saw no person at all in the whole frame (for Discord).
     used: times of shots already sent for this trip. Those exact shots are never sent again
     (so "came back inside" never repeats the "went out" photo); shots a minute or more away
@@ -264,21 +293,28 @@ def best_photo(cams, t0, t1=None, no_people=False, used=None):
     shots = far or shots
     if not shots:
         return None
-    shots = sorted(shots, key=lambda e: e[0], reverse=True)[:8]
-    best, best_s, info = None, -1.0, None
+    n = len(shots)
+    shots = sorted(shots, key=lambda e: e[0], reverse=True)[:20]   # face shots are often not the sharpest
+    best, best_s, info, best_t = None, -1.0, None, None
     for q, t, jpg, box, name in shots:
         frame = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
-        try:
-            nice = MessWatch.photo_score(frame_photo(frame, box))
-        except Exception as e:
-            log.warning("photo score failed: %s", e)
-            nice = 0.5
-        score = 0.5 * q + 0.5 * nice
+        face = _looks.get((name, t))
+        if face is None:
+            try:
+                face = _looks[(name, t)] = MessWatch.photo_score(dog_crop(frame, box))
+            except Exception as e:
+                log.warning("photo score failed: %s", e)
+                face = 0.0
+        score = 0.3 * q + 0.7 * face
         if score > best_s:
-            best, best_s = (frame, box), score
-            info = (name, time.strftime("%H:%M:%S", time.localtime(t)), q, nice)
-            best_t = t
-    log.info("photo: picked %s %s of %d (quick %.2f, looks %.2f)", info[0], info[1], len(shots), info[2], info[3])
+            best, best_s, best_t = (frame, box), score, t
+            info = (name, time.strftime("%H:%M:%S", time.localtime(t)), q, face)
+    if len(_looks) > 2000:
+        _looks.clear()
+    if info[3] < min_face:
+        log.info("photo: no face shot yet (best %.2f of %d)", info[3], n)
+        return None
+    log.info("photo: picked %s %s of %d (quick %.2f, face %.2f)", info[0], info[1], n, info[2], info[3])
     if used is not None:
         used.append(best_t)
     return frame_photo(*best)
@@ -720,7 +756,7 @@ class Tracker:
         if abs(dx) > 100 and now - self.reaim_t > 1800 and not self.flex.seen_recently(60):
             self.reaim_t = now
             hist.clear()
-            self.reaim(mode, dx)
+            log.info("flex cam reads %dpx off the %s view - not moving it", dx, mode)
 
     def adjust_flap(self, mode, off):
         base = CFG["views"].get(mode, {}).get("flap")
@@ -802,7 +838,9 @@ class Tracker:
         # Came in = the inside cam saw her after her last outdoor sighting, or the outdoor cam
         # has watched IN_GONE_S of live video without a single glimpse of her. Lying still or
         # half out of frame used to read as "came inside" after 5 min and then "went out" again.
-        if self.room.seen_t > last + 5:
+        with self.room.lock:
+            inside = sum(1 for p in self.room.track if p[0] > last + 5)
+        if inside >= 3:                            # a few confirmed frames, not one stray "dog"
             log.info("in: the living room cam saw her")
             self.went("in", last, None, self.flex.snap)
         elif self.flex.unseen_watch > IN_GONE_S:
@@ -826,8 +864,8 @@ class Tracker:
             self.pending_out = (t, snap, pic)
         elif direction == "in" and self.outside:
             self.outside = False
-            msg = (f"Out on the outdoor for {dur(max(0, t - self.out_t))}, last seen outside "
-                   f"at {time.strftime('%I:%M %p', time.localtime(t)).lstrip('0')}")
+            msg = (f"Out on the outdoor for {for_how_long(max(0, t - self.out_t))}, "
+                   f"last seen outside at {clock(t)}")
             photo = best_photo([self.flex], self.out_t - 10, t + 5,
                                used=self.sent["phone"]) if self.mode == "outdoor" else None
             notify("Dog came back inside", msg,
@@ -847,22 +885,34 @@ class Tracker:
         if not self.pending_out or now - self.pending_out[0] < OUT_CONFIRM_S:
             return
         t, snap, pic = self.pending_out
-        self.pending_out = None
         if self.room.seen_t > t + 3:
+            self.pending_out = None
             log.info("out event cancelled - seen inside afterwards")
             return
         if self.mode == "outdoor" and self.flex.raw_t < t + 10:
+            self.pending_out = None
             log.info("out event cancelled - only a brief visit")
             return
+        sent = {"phone": [], "discord": []}
+        photo = None
+        if self.mode == "outdoor":
+            # She usually walks out back-first; hold the alert a little for a shot of her face.
+            late = now - t >= OUT_CONFIRM_S + OUT_PHOTO_WAIT_S
+            if not late and now - getattr(self, "photo_try_t", 0) < 15:
+                return
+            self.photo_try_t = now
+            photo = best_photo([self.flex], t - 10, now, used=sent["phone"], min_face=0 if late else GOOD_FACE)
+            if photo is None and not late:
+                return
+        self.pending_out = None
         self.outside, self.out_t = True, t
-        self.sent = {"phone": [], "discord": []}
+        self.sent = sent
         self.save()
         if self.wake and t - self.wake["t"] < 300:
             title, msg = "Dog woke up and went out", f"Onto the outdoor after a {dur(self.wake['dur'])} nap"
             self.wake = None
         else:
-            title, msg = "Dog went out on the outdoor", time.strftime("At %I:%M %p", time.localtime(t))
-        photo = best_photo([self.flex], t - 10, now, used=self.sent["phone"]) if self.mode == "outdoor" else None
+            title, msg = "Dog went out on the outdoor", f"At {clock(t)}"
         notify(title, msg, photo if photo is not None else snap, tags="dog,sunny")
         if self.mode == "outdoor":
             Discord.post(title, msg, best_photo([self.flex], t - 10, now, no_people=True,
@@ -879,6 +929,8 @@ class Tracker:
             if now - self.last_wake_t < 600:
                 return
             for cam in self.cams:
+                if cam is self.flex and self.mode == "outdoor":
+                    continue
                 with cam.lock:
                     pts = [p for p in cam.track if now - p[0] <= NAP_S]
                 if len(pts) < 0.4 * NAP_S * cam.fps or now - pts[0][0] < NAP_S - 60:
@@ -889,8 +941,7 @@ class Tracker:
                     continue
                 self.nap = {"cam": cam, "start": pts[0][0], "pos": pos}
                 photo = best_photo([cam], pts[0][0], now)
-                notify("Dog is napping", f"In the {cam.area} since "
-                       + time.strftime("%I:%M %p", time.localtime(pts[0][0])),
+                notify("Dog is napping", f"{place(cam.area).capitalize()} since {clock(pts[0][0])}",
                        photo if photo is not None else cam.snap, priority=2,
                        tags="dog,zzz")
                 return
@@ -914,14 +965,15 @@ class Tracker:
         here = [c for c in self.cams if c.seen_recently(30)]
         if w["cam"] in here:
             photo = best_photo([w["cam"]], w["t"] - 60, now)
-            notify("Dog woke up", f"{nap.capitalize()}, still in the {w['cam'].area}",
+            notify("Dog woke up", f"{nap.capitalize()}, still {place(w['cam'].area)}",
                    photo if photo is not None else w["cam"].snap, tags="dog")
         elif here:
             photo = best_photo([here[0]], w["t"] - 60, now)
-            notify("Dog woke up", f"{nap.capitalize()}, now in the {here[0].area}",
+            notify("Dog woke up", f"{nap.capitalize()}, now {place(here[0].area)}",
                    photo if photo is not None else here[0].snap, tags="dog")
         else:
-            notify("Dog woke up and wandered off", f"Left the {w['cam'].area} {nap}", tags="dog")
+            notify("Dog woke up and wandered off", f"{nap.capitalize()}, no longer {place(w['cam'].area)}",
+                   tags="dog")
 
 
 class MessWatch:
@@ -956,11 +1008,10 @@ class MessWatch:
         cls.clip = (model.eval(), pre, text, torch)
         log.info("CLIP loaded")
 
-    GOOD = ["a clear photo of a fluffy white dog's face looking at the camera",
-            "a cute white dog lying down relaxing", "a close-up portrait of a happy white dog",
-            "a white dog sitting and looking at the camera"]
-    BAD = ["a blurry photo of a dog", "the back of a dog walking away", "a dog mostly out of frame",
-           "a dark grainy photo", "a photo of a railing with no dog", "a dog's tail and back"]
+    GOOD = ["a photo of a dog's face with its eyes and nose visible", "a white dog's head in profile",
+            "a white dog lying down with its head visible"]
+    BAD = ["the back of a fluffy white dog with no face visible", "a blurry white blob",
+           "a white dog's body cut off by the edge of the photo", "an empty outdoor railing"]
     photo_text = None
 
     @classmethod
@@ -1277,7 +1328,11 @@ class Patrol:
         now = time.time()
         unseen = now - max(self.cam.seen_t, self.flex.seen_t, self.flex.raw_t)
         t = self.tracker
-        if t.outside or t.pending_out or unseen < self.AFTER or now - self.last < self.EVERY:
+        # While she's out, look indoors once the outdoor cam has had 2 min of live video without
+        # her: finding her inside ends the trip right away instead of after IN_GONE_S.
+        if t.pending_out or (t.outside and self.flex.unseen_watch < 120):
+            return
+        if unseen < self.AFTER or now - self.last < self.EVERY:
             return
         if now - self.cam.frame_t > 10:
             return                                   # ceiling cam is off / not streaming
@@ -1320,7 +1375,7 @@ class Patrol:
                     if hit:
                         found = (frame, hit)
                         break
-                    if self.flex.seen_recently(30) or t.pending_out or t.outside:
+                    if self.flex.seen_recently(30) or t.pending_out:
                         log.info("patrol: she turned up on the outdoor cam - sweep stopped")
                         return True
                     before = gray(frame)
