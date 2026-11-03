@@ -1272,6 +1272,7 @@ class Patrol:
     ROWS = sorted({s["tilt"] for s in CFG["spots"]})
     MAX_STEPS = 24                                   # safety; the pan stop normally ends a row first
     DWELL = CFG.get("patrol_dwell_s", 8)
+    HOLD = CFG.get("patrol_found_hold_s", 120)       # stay on a patrol hit so the scanner can confirm her
 
     def __init__(self, cam, flex, tracker):
         import ptzctl
@@ -1333,7 +1334,7 @@ class Patrol:
         # her: finding her inside ends the trip right away instead of after IN_GONE_S.
         if t.pending_out or (t.outside and self.flex.unseen_watch < 120):
             return
-        if unseen < self.AFTER or now - self.last < self.EVERY:
+        if unseen < self.AFTER or now - self.last < getattr(self, "wait", self.EVERY):
             return
         if now - self.cam.frame_t > 10:
             return                                   # ceiling cam is off / not streaming
@@ -1341,9 +1342,12 @@ class Patrol:
         found = self.sweep()
         self.last = time.time()
         if found:
+            self.wait = self.HOLD
             return
+        self.wait = self.EVERY
         log.info("patrol: swept everything, not found (bedroom / bathroom?) - next sweep in %s", dur(self.EVERY))
-        self.go(self.home)
+        if self.EVERY:                               # non-stop search: the next sweep homes itself
+            self.go(self.home)
 
     def look(self):
         """Fresh frame after the camera settled: is she in it? (indoor thresholds)"""

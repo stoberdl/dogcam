@@ -5,6 +5,7 @@ app's presets are not exposed over ONVIF). So: drive into the pan stop and the f
 ("home"), then reach a spot by one tilt move plus N fixed-length pan steps. Same routine every time
 = the same view every time.
 """
+import logging
 import os, time
 
 import cv2
@@ -26,15 +27,26 @@ class Ptz:
         """grab() must return a fresh BGR frame (any size)."""
         ip = url.split("@")[1].split(":")[0]
         user, pw = url.split("//")[1].split("@")[0].split(":")
-        self.svc = ONVIFCamera(ip, 8899, user, pw, WSDL, transport=Transport(timeout=10, operation_timeout=10)).create_ptz_service()
+        self.svc = ONVIFCamera(ip, 8899, user, pw, WSDL, transport=Transport(timeout=5, operation_timeout=5)).create_ptz_service()
         self.tok = "Profile_token1"
         self.grab = grab
         self.at = None                     # (tilt_s, steps) we are parked at, None = unknown
 
+    def _call(self, fn, arg, tries=3):
+        """The camera's control port often stalls for a moment; one slow reply must not end a sweep."""
+        for i in range(tries):
+            try:
+                return fn(arg)
+            except Exception as e:
+                if i == tries - 1:
+                    raise
+                logging.getLogger("dogcam").warning("ptz: %s failed (%s), retrying", getattr(fn, "__name__", "call"), type(e).__name__)
+                time.sleep(1)
+
     def move(self, x, y, s):
-        self.svc.ContinuousMove({"ProfileToken": self.tok, "Velocity": {"PanTilt": {"x": x, "y": y}}})
+        self._call(self.svc.ContinuousMove, {"ProfileToken": self.tok, "Velocity": {"PanTilt": {"x": x, "y": y}}})
         time.sleep(s)
-        self.svc.Stop({"ProfileToken": self.tok, "PanTilt": True})
+        self._call(self.svc.Stop, {"ProfileToken": self.tok, "PanTilt": True})
         time.sleep(1.5)
 
     def _gray(self):
