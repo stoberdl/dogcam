@@ -349,9 +349,9 @@ class DogCheck:
                 import open_clip
                 tok = open_clip.get_tokenizer("ViT-B-32")
                 with torch.no_grad():
-                    t = model.encode_text(tok(cls.DOG + cls.NOT))
+                    t = model.encode_text(tok(cls.DOG + cls.NOT).to(next(model.parameters()).device))
                 cls.text = t / t.norm(dim=-1, keepdim=True)
-            img = pre(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))).unsqueeze(0)
+            img = pre(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))).unsqueeze(0).to(next(model.parameters()).device)
             with torch.no_grad():
                 f = model.encode_image(img)
                 f /= f.norm(dim=-1, keepdim=True)
@@ -1001,9 +1001,10 @@ class MessWatch:
     def load_clip(cls):
         import open_clip, torch
         model, _, pre = open_clip.create_model_and_transforms("ViT-B-32", pretrained="laion2b_s34b_b79k")
+        model = model.to("cuda" if torch.cuda.is_available() else "cpu")
         tok = open_clip.get_tokenizer("ViT-B-32")
         with torch.no_grad():
-            text = model.encode_text(tok(cls.MESS + cls.OTHER))
+            text = model.encode_text(tok(cls.MESS + cls.OTHER).to(next(model.parameters()).device))
             text /= text.norm(dim=-1, keepdim=True)
         cls.clip = (model.eval(), pre, text, torch)
         log.info("CLIP loaded")
@@ -1025,9 +1026,9 @@ class MessWatch:
                 import open_clip
                 tok = open_clip.get_tokenizer("ViT-B-32")
                 with torch.no_grad():
-                    t = model.encode_text(tok(cls.GOOD + cls.BAD))
+                    t = model.encode_text(tok(cls.GOOD + cls.BAD).to(next(model.parameters()).device))
                 cls.photo_text = t / t.norm(dim=-1, keepdim=True)
-            img = pre(Image.fromarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))).unsqueeze(0)
+            img = pre(Image.fromarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))).unsqueeze(0).to(next(model.parameters()).device)
             with torch.no_grad():
                 f = model.encode_image(img)
                 f /= f.norm(dim=-1, keepdim=True)
@@ -1046,14 +1047,14 @@ class MessWatch:
         cls.warm()
         with cls.clip_lock:
             model, pre, text, torch = cls.clip
-            img = pre(Image.fromarray(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB))).unsqueeze(0)
+            img = pre(Image.fromarray(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB))).unsqueeze(0).to(next(model.parameters()).device)
             with torch.no_grad():
                 f = model.encode_image(img)
                 f /= f.norm(dim=-1, keepdim=True)
                 probs = (100 * f @ text.T).softmax(-1)[0].tolist()
         labels = cls.MESS + cls.OTHER
         top = sorted(zip(probs, labels), reverse=True)[:3]
-        return sum(probs[:len(cls.MESS)]), top, f[0].numpy()
+        return sum(probs[:len(cls.MESS)]), top, f[0].cpu().numpy()
 
     def run(self):
         while True:
