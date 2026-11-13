@@ -157,11 +157,40 @@ class Discord:
                  "on outdoor view" if ok else "not on view, skipped")
         return ok
 
+    # Outside temperature for the post. City-level on purpose: the NWS
+    # station at the OSU airport, the same one the Lights dashboard uses, so it says
+    # "Your City" and nothing closer. Cached 10 min; any failure just leaves it out.
+    _wx = (0.0, None)
+
+    @classmethod
+    def weather(cls):
+        if time.time() - cls._wx[0] < 600:
+            return cls._wx[1]
+        text = None
+        try:
+            p = requests.get("https://api.weather.gov/stations/KJFK/observations/latest",
+                             headers={"User-Agent": "dogcam-dog (home use)"}, timeout=8).json()["properties"]
+            c = p["temperature"]["value"]
+            age = time.time() - time.mktime(time.strptime(p["timestamp"][:19], "%Y-%m-%dT%H:%M:%S")) + time.timezone
+            if c is not None and age < 3 * 3600:
+                f = round(c * 9 / 5 + 32)
+                feel = p.get("windChill", {}).get("value") or p.get("heatIndex", {}).get("value")
+                feel = round(feel * 9 / 5 + 32) if feel is not None else None
+                # Just the two temps: no conditions text.
+                text = f"{f}\u00b0F (feels {feel if feel is not None else f}\u00b0F)"
+        except Exception as e:
+            log.warning("weather lookup failed: %s", e)
+        cls._wx = (time.time(), text)
+        return text
+
     @classmethod
     def post(cls, title, msg, frame):
         hook = CFG.get("discord_webhook")
         if not hook or not cls.on():
             return
+        wx = cls.weather() or ""               # right after the status line
+        if wx:
+            wx = f" \u00b7 {wx}"
         # Outdoor cam photos only, any time of day; never an indoor shot.
         if CFG.get("flex_fixed_view") != "outdoor":
             log.info("Discord: skipped, flex cam is not pinned to the outdoor")
@@ -188,7 +217,7 @@ class Discord:
 
         def send():
             try:
-                r = requests.post(hook, data={"content": f"**{title}**\n{msg}"},
+                r = requests.post(hook, data={"content": f"**{title}**{wx}\n{msg}"},
                                   files={"file": ("dog.jpg", jpg, "image/jpeg")} if jpg else None,
                                   timeout=30)
                 log.info("Discord post: HTTP %s", r.status_code)
