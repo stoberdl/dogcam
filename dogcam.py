@@ -184,8 +184,72 @@ class Discord:
         cls._wx = (time.time(), text)
         return text
 
+    # GIFs: for "went out" posts, a fresh clip straight from the outdoor cam
+    # (the in-memory frames are ~1 a second, too choppy). Every sampled frame gets the same
+    # strict person check as the still, and she has to be in most of it; otherwise the still.
+    # Quality: the cam
+    # sends 2304x1296 at 15 fps; keep all 15 fps, 960 px wide, a full 256-colour palette from
+    # the whole clip and smooth (sierra) dithering. Tested: looks like the source, ~5.5 MB for
+    # 4 s. If a busy clip goes over 7.5 MB it is redone without dithering (~1.7 MB, a little
+    # flatter); over Discord's limit even then, the still photo is used instead.
+    GIF_SECONDS, GIF_FPS, GIF_WIDTH = 4, 15, 960
+
     @classmethod
-    def post(cls, title, msg, frame):
+    def clip_gif(cls):
+        url = next(c["url"] for c in CFG["cameras"] if c.get("area") == "outdoor")
+        src, out = HERE / "dog_post.mp4", HERE / "dog_post.gif"
+        try:
+            subprocess.run([CFG["ffmpeg"], "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
+                            "-timeout", "10000000", "-t", str(cls.GIF_SECONDS), "-i", url,
+                            "-an", "-c", "copy", "-y", str(src)], timeout=40, check=True)
+            data = None
+            for dither in ("sierra2_4a", "none"):
+                vf = (f"fps={cls.GIF_FPS},scale={cls.GIF_WIDTH}:-2:flags=lanczos,split[a][b];"
+                      "[a]palettegen=max_colors=256:stats_mode=full[p];"
+                      f"[b][p]paletteuse=dither={dither}")
+                subprocess.run([CFG["ffmpeg"], "-hide_banner", "-loglevel", "error", "-i", str(src),
+                                "-vf", vf, "-loop", "0", "-y", str(out)], timeout=120, check=True)
+                data = out.read_bytes()
+                if len(data) <= 7_500_000:
+                    break
+                log.info("Discord GIF: %d KB with %s dithering, trying lighter", len(data) // 1024, dither)
+            if len(data) > 9_500_000:
+                log.info("Discord GIF: too big (%d KB), using the photo", len(data) // 1024)
+                return None
+            cap = cv2.VideoCapture(str(out))
+            frames_ = []
+            while True:
+                ok, f = cap.read()
+                if not ok:
+                    break
+                frames_.append(f)
+            cap.release()
+            sample = frames_[::max(1, len(frames_) // 8)][:8]
+            if len(sample) < 4:
+                return None
+            seen = 0
+            for f in sample:
+                with yolo_lock:
+                    r = yolo(f, classes=[PERSON, CAT, DOG, SHEEP], conf=0.15, verbose=False)[0]
+                cls_conf = list(zip(r.boxes.cls.tolist(), r.boxes.conf.tolist()))
+                if any(int(c) == PERSON for c, _ in cls_conf):
+                    log.info("Discord GIF: possible person in the clip, using the photo")
+                    return None
+                seen += any(int(c) != PERSON and v >= 0.25 for c, v in cls_conf)
+            if seen < len(sample) // 2:
+                log.info("Discord GIF: she is in only %d of %d frames, using the photo", seen, len(sample))
+                return None
+            log.info("Discord GIF: %d KB, she is in %d of %d frames", len(data) // 1024, seen, len(sample))
+            return data
+        except Exception as e:
+            log.warning("Discord GIF failed (%s), using the photo", e)
+            return None
+        finally:
+            out.unlink(missing_ok=True)
+            src.unlink(missing_ok=True)
+
+    @classmethod
+    def post(cls, title, msg, frame, gif=False):
         hook = CFG.get("discord_webhook")
         if not hook or not cls.on():
             return
@@ -218,9 +282,11 @@ class Discord:
 
         def send():
             try:
+                clip = cls.clip_gif() if gif and jpg else None
+                files = ({"file": ("dog.gif", clip, "image/gif")} if clip
+                         else {"file": ("dog.jpg", jpg, "image/jpeg")} if jpg else None)
                 r = requests.post(hook, data={"content": f"**{title}**{wx}\n{msg}"},
-                                  files={"file": ("dog.jpg", jpg, "image/jpeg")} if jpg else None,
-                                  timeout=30)
+                                  files=files, timeout=60)
                 log.info("Discord post: HTTP %s", r.status_code)
             except Exception as e:
                 log.warning("Discord post failed: %s", e)
@@ -1003,7 +1069,7 @@ class Tracker:
             title, msg = "Dog went out on the outdoor", f"At {clock(t)}"
         notify(title, msg, photo if photo is not None else snap, tags="dog,sunny")
         if self.mode == "outdoor":
-            Discord.post(title, msg, best_photo([self.flex], t - 10, now, no_people=True,
+            Discord.post(title, msg, gif=True, frame=best_photo([self.flex], t - 10, now, no_people=True,
                                                 used=self.sent["discord"], min_face=POST_MIN_FACE,
                                         variety=True))
         self.save()
