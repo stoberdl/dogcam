@@ -25,7 +25,8 @@ CONF = CFG.get("min_conf", 0.45)
 NAP_S = CFG.get("nap_min", 15) * 60                # still this long = napping
 OUT_CONFIRM_S = CFG.get("out_confirm_s", 90)       # quick peeks outside are not reported
 OUT_PHOTO_WAIT_S = CFG.get("out_photo_wait_s", 90)  # after that, wait up to this long for a shot showing her face
-GOOD_FACE = CFG.get("good_face", 0.3)              # face score that counts as a good photo
+GOOD_FACE = CFG.get("good_face", 0.2)              # face score that counts as a good photo
+POST_MIN_FACE = CFG.get("post_min_face", 0.01)
 IN_GONE_S = CFG.get("in_gone_s", 300)              # outdoor cam empty this long = she came in
 FLAP_MOTION = CFG.get("flap_motion", 8.0)          # mean pixel change in the flap = flap moving
 MESS_P = CFG.get("mess_p", 0.55)                   # CLIP probability needed for a mess alert
@@ -301,6 +302,13 @@ def dog_crop(frame, box):
 
 
 _looks = {}                                    # (cam, shot time) -> face score; shots don't change
+_hashes = {}                                   # shot time -> dhash of photos already sent
+DUP_BITS = 30                                  # dhash bits (of 256) that count as the same picture
+
+
+def dhash(frame):
+    g = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (17, 16))
+    return g[:, 1:] > g[:, :-1]
 
 
 def best_photo(cams, t0, t1=None, no_people=False, used=None, min_face=0.0):
@@ -326,27 +334,37 @@ def best_photo(cams, t0, t1=None, no_people=False, used=None, min_face=0.0):
     n = len(shots)
     shots = sorted(shots, key=lambda e: e[0], reverse=True)[:20]   # face shots are often not the sharpest
     best, best_s, info, best_t = None, -1.0, None, None
+    seen = [_hashes[u] for u in (used or ()) if u in _hashes]
     for q, t, jpg, box, name in shots:
         frame = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+        hsh = dhash(frame)
+        if any(int((hsh != h).sum()) <= DUP_BITS for h in seen):
+            continue                           # same pose as a photo already sent this trip
         face = _looks.get((name, t))
         if face is None:
             try:
-                face = _looks[(name, t)] = MessWatch.photo_score(dog_crop(frame, box))
+                face = _looks[(name, t)] = MessWatch.photo_score(frame_photo(frame, box))
             except Exception as e:
                 log.warning("photo score failed: %s", e)
                 face = 0.0
         score = 0.3 * q + 0.7 * face
         if score > best_s:
-            best, best_s, best_t = (frame, box), score, t
+            best, best_s, best_t, best_h = (frame, box), score, t, hsh
             info = (name, time.strftime("%H:%M:%S", time.localtime(t)), q, face)
     if len(_looks) > 2000:
         _looks.clear()
+    if best is None:
+        log.info("photo: only near-copies of photos already sent (%d shots)", n)
+        return None
     if info[3] < min_face:
         log.info("photo: no face shot yet (best %.2f of %d)", info[3], n)
         return None
     log.info("photo: picked %s %s of %d (quick %.2f, face %.2f)", info[0], info[1], n, info[2], info[3])
     if used is not None:
         used.append(best_t)
+        _hashes[best_t] = best_h
+        if len(_hashes) > 500:
+            _hashes.clear()
     return frame_photo(*best)
 
 
@@ -934,7 +952,7 @@ class Tracker:
             if self.mode == "outdoor":
                 Discord.post("Dog came back inside", msg,
                              best_photo([self.flex], self.out_t - 10, t + 5, no_people=True,
-                                        used=self.sent["discord"]))
+                                        used=self.sent["discord"], min_face=POST_MIN_FACE))
             self.sent = {"phone": [], "discord": []}
             self.save()
         elif direction == "in" and self.pending_out:
@@ -976,7 +994,7 @@ class Tracker:
         notify(title, msg, photo if photo is not None else snap, tags="dog,sunny")
         if self.mode == "outdoor":
             Discord.post(title, msg, best_photo([self.flex], t - 10, now, no_people=True,
-                                                used=self.sent["discord"]))
+                                                used=self.sent["discord"], min_face=POST_MIN_FACE))
         self.save()
 
     def back_in_without_door(self, now):
@@ -1069,10 +1087,12 @@ class MessWatch:
         cls.clip = (model.eval(), pre, text, torch)
         log.info("CLIP loaded")
 
-    GOOD = ["a photo of a dog's face with its eyes and nose visible", "a white dog's head in profile",
-            "a white dog lying down with its head visible"]
-    BAD = ["the back of a fluffy white dog with no face visible", "a blurry white blob",
-           "a white dog's body cut off by the edge of the photo", "an empty outdoor railing"]
+    GOOD = ["a cute photo of a fluffy white dog's face looking at the camera",
+            "a nice photo of a white dog's head in profile",
+            "a white dog lying down with its face visible"]
+    BAD = ["a close-up of the back and tail of a fluffy white dog, no face visible",
+           "a blurry photo", "a dog mostly cut off by the edge of the photo, only part of its body visible",
+           "an empty outdoor railing", "a dark underexposed photo"]
     photo_text = None
 
     @classmethod
