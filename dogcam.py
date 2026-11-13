@@ -82,6 +82,63 @@ def notify(title, msg, frame=None, priority=3, tags="dog", actions=None):
     threading.Thread(target=send, daemon=True).start()
 
 
+class PersonCheck:
+    """Second opinion on outdoor "Person on camera" alerts from Claude Sonnet. YOLO often calls Dog's tail or back
+    a person. The alert still goes out at once; Sonnet looks at the same photo (rules in
+    CLAUDE.md, "Person-alert check") and, if it was Dog or nothing, a follow-up says so."""
+    DIR = HERE / "person_checks"
+    CLAUDE = str(Path.home() / ".local" / "bin" / "claude")
+    busy = threading.Lock()
+
+    @classmethod
+    def start(cls, cam_name, pic, t):
+        if not cls.busy.acquire(blocking=False):
+            log.info("person check: one already running, skipped")
+            return
+        try:
+            cls.DIR.mkdir(exist_ok=True)
+            path = cls.DIR / time.strftime("%Y%m%d-%H%M%S.jpg", time.localtime(t))
+            cv2.imwrite(str(path), pic, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        except Exception as e:
+            cls.busy.release()
+            log.warning("person check: could not save photo: %s", e)
+            return
+        threading.Thread(target=cls._run, args=(cam_name, path, t), name="person-check", daemon=True).start()
+
+    @classmethod
+    def _run(cls, cam_name, path, t):
+        verdict, reason = "unsure", ""
+        try:
+            prompt = (f"A DogCam 'Person on camera' alert just fired on the {cam_name} (outdoor). "
+                      f"Read the photo {path} and judge it using the 'Person-alert check' section of "
+                      "CLAUDE.md. Reply with exactly one JSON line: "
+                      '{"verdict": "person|dog|nothing|unsure", "reason": "<one short sentence>"}')
+            r = subprocess.run([cls.CLAUDE, "-p", prompt, "--model", "sonnet", "--allowedTools", "Read",
+                                "--output-format", "text"], cwd=str(HERE), capture_output=True,
+                               text=True, timeout=240)
+            line = next((l for l in reversed(r.stdout.strip().splitlines()) if l.strip().startswith("{")), "")
+            out = json.loads(line) if line else {}
+            if out.get("verdict") in ("person", "dog", "nothing", "unsure"):
+                verdict, reason = out["verdict"], str(out.get("reason", ""))[:200]
+            else:
+                log.warning("person check: no verdict (exit %s): %s", r.returncode, (r.stdout or r.stderr)[-300:])
+        except Exception as e:
+            log.warning("person check failed: %s", e)
+        finally:
+            cls.busy.release()
+        log.info("person check (Sonnet) %s: %s - %s", path.name, verdict, reason)
+        try:
+            with open(cls.DIR / "verdicts.jsonl", "a") as f:
+                f.write(json.dumps({"t": t, "photo": path.name, "cam": cam_name,
+                                    "verdict": verdict, "reason": reason}) + "\n")
+        except Exception as e:
+            log.warning("person check: could not save verdict: %s", e)
+        if verdict in ("dog", "nothing"):
+            what = "it was just Dog" if verdict == "dog" else "nothing there"
+            notify(f"False alarm: {what}", f"The {clock(t)} person alert on the outdoor: {reason}",
+                   priority=2, tags="dog" if verdict == "dog" else "white_check_mark")
+
+
 class PersonMute:
     """'That's me' button on person alerts: no person alerts from any cam for the next 2 hours."""
     until = 0.0
@@ -671,6 +728,8 @@ class Cam:
                     log.info("person seen on %s (best conf %.2f)", self.name, self.person_snap_p)
                     notify("Person on camera", f"{self.name}: someone is in view ({self.area})",
                            self.person_snap, priority=4, tags="bust_in_silhouette", actions=PersonMute.action())
+                    if "outdoor" in str(self.area).lower() and self.person_snap is not None:
+                        PersonCheck.start(self.name, self.person_snap, now)
                 self.person_snap_p = 0.0
             if best:
                 self.raw_t = now
