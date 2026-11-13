@@ -240,8 +240,9 @@ class Discord:
                 f = round(c * 9 / 5 + 32)
                 feel = p.get("windChill", {}).get("value") or p.get("heatIndex", {}).get("value")
                 feel = round(feel * 9 / 5 + 32) if feel is not None else None
-                # Just the two temps: no conditions text.
-                text = f"{f}\u00b0F (feels {feel if feel is not None else f}\u00b0F)"
+                # Just the two temps: no conditions text. "Feels" only
+                # when it differs by more than 2 degrees; otherwise just the temp.
+                text = f"{f}\u00b0F" + (f" (feels {feel}\u00b0F)" if feel is not None and abs(feel - f) > 2 else "")
         except Exception as e:
             log.warning("weather lookup failed: %s", e)
         cls._wx = (time.time(), text)
