@@ -30,6 +30,7 @@ IN_GONE_S = CFG.get("in_gone_s", 300)              # outdoor cam empty this long
 FLAP_MOTION = CFG.get("flap_motion", 8.0)          # mean pixel change in the flap = flap moving
 MESS_P = CFG.get("mess_p", 0.55)                   # CLIP probability needed for a mess alert
 PERSON, CAT, DOG, SHEEP = 0, 15, 16, 18
+PERSON_IS_DOG_MEDIAN = CFG.get("person_is_dog_median", 0.35)
 
 logging.basicConfig(filename=HERE / "dogcam.log", level=logging.INFO,
                     format="%(asctime)s %(threadName)s %(message)s", force=True)
@@ -394,6 +395,8 @@ class Cam:
         self.unseen_watch = 0.0                # seconds of live video since the last sighting (stream gaps don't count)
         self.person_t = 0.0
         self.person_hits = deque(maxlen=6)
+        self.person_dogs = deque(maxlen=6)     # same 6 frames: CLIP dog score of the "person", None if none
+        self.pscores = {}                      # this frame: box -> CLIP dog score
         self.person_alert_t = 0.0
         self.person_snap, self.person_snap_t, self.person_snap_p = None, 0.0, 0.0
         self.box = None                        # last confirmed box, normalised xyxy
@@ -521,6 +524,8 @@ class Cam:
                 self.person_t = now
             strong = max((p for p, _ in people if p >= 0.6), default=0)
             self.person_hits.append(strong > 0)
+            top = max((x for x in people if x[0] >= 0.6), key=lambda x: x[0], default=None)
+            self.person_dogs.append(self.pscores.get(tuple(float(v) for v in top[1]), 0.0) if top else None)
             if strong and (now - self.person_snap_t > 15 or strong >= self.person_snap_p):
                 # keep the clearest frame of them, so the alert photo actually shows the person
                 pic = frame.copy()
@@ -528,9 +533,15 @@ class Cam:
                     x1, y1, x2, y2 = (int(v) for v in np.array(b) * [W, H, W, H])
                     cv2.rectangle(pic, (x1, y1), (x2, y2), (0, 0, 255), 3)
                 self.person_snap, self.person_snap_t, self.person_snap_p = pic, now, strong
-            # A person on camera -> phone only (never Discord). 3 of the last 6 frames, then quiet 10 min.
+            if (sum(self.person_hits) >= 3 and now - self.person_alert_t > 600
+                    and self._person_dog_median() >= PERSON_IS_DOG_MEDIAN):
+                self._save_tail(now)
+                self.person_hits.clear()
+                self.person_dogs.clear()
+                self.person_snap_p = 0.0
             if sum(self.person_hits) >= 3 and now - self.person_alert_t > 600:
                 self.person_alert_t = now
+                self.person_dogs.clear()
                 self.person_hits.clear()
                 if now < PersonMute.until:
                     log.info("person seen on %s - not sent, 'That's me' pause active", self.name)
@@ -573,9 +584,27 @@ class Cam:
         while self.door_log and now - self.door_log[0][0] > 60:
             self.door_log.popleft()
 
+    def _person_dog_median(self):
+        scores = [d for d in self.person_dogs if d is not None]
+        return float(np.median(scores)) if scores else 0.0
+
+    def _save_tail(self, now):
+        """Keep the photo of every alert this skips, so the rule can be audited."""
+        med = self._person_dog_median()
+        log.info("%s: person alert skipped, looks like Dog (median CLIP %.0f%% dog, %d frames)",
+                 self.name, med * 100, sum(d is not None for d in self.person_dogs))
+        try:
+            d = HERE / "person_skipped"
+            d.mkdir(exist_ok=True)
+            cv2.imwrite(str(d / time.strftime(f"%Y%m%d-%H%M%S-{int(med * 100)}.jpg", time.localtime(now))),
+                        self.person_snap)
+        except Exception as e:
+            log.warning("could not save skipped person photo: %s", e)
+
     def _dog_people(self, now, frame, cls, conf, xyxy):
         """YOLO 'person' boxes (>= 0.5) that CLIP is sure (>= 0.8) are really Dog."""
         out = []
+        self.pscores = {}
         for c, p, b in zip(cls, conf, xyxy):
             if c != PERSON or p < 0.5:
                 continue
@@ -589,10 +618,12 @@ class Cam:
                     log.warning("person dog check failed: %s", e)
                     continue                  # can't tell: treat it as a person
                 self.pverdict = (now, b, dog)
+                self.pscores[tuple(float(v) for v in b)] = dog
                 if dog >= 0.8 and now - self.pverdict_log > 60:
                     self.pverdict_log = now
                     log.info("%s: YOLO person %.2f is Dog up close (CLIP %.0f%% dog) - no person alert",
                              self.name, p, dog * 100)
+            self.pscores[tuple(float(v) for v in b)] = dog
             if dog >= 0.8:
                 out.append((p, b))
         return out
