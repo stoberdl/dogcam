@@ -87,11 +87,17 @@ class PersonCheck:
     a person. The alert still goes out at once; Sonnet looks at the same photo (rules in
     CLAUDE.md, "Person-alert check") and, if it was Dog or nothing, a follow-up says so."""
     DIR = HERE / "person_checks"
+    # Living room cam too, for a week only. After this date it is outdoor-only again.
+    INDOOR_UNTIL = time.mktime((2026, 11, 20, 23, 59, 0, 0, 0, -1))
+
+    @classmethod
+    def wanted(cls, area):
+        return "outdoor" in str(area).lower() or time.time() < cls.INDOOR_UNTIL
     CLAUDE = str(Path.home() / ".local" / "bin" / "claude")
     busy = threading.Lock()
 
     @classmethod
-    def start(cls, cam_name, pic, t):
+    def start(cls, cam_name, area, pic, t):
         if not cls.busy.acquire(blocking=False):
             log.info("person check: one already running, skipped")
             return
@@ -103,13 +109,13 @@ class PersonCheck:
             cls.busy.release()
             log.warning("person check: could not save photo: %s", e)
             return
-        threading.Thread(target=cls._run, args=(cam_name, path, t), name="person-check", daemon=True).start()
+        threading.Thread(target=cls._run, args=(cam_name, area, path, t), name="person-check", daemon=True).start()
 
     @classmethod
-    def _run(cls, cam_name, path, t):
+    def _run(cls, cam_name, area, path, t):
         verdict, reason = "unsure", ""
         try:
-            prompt = (f"A DogCam 'Person on camera' alert just fired on the {cam_name} (outdoor). "
+            prompt = (f"A DogCam 'Person on camera' alert just fired on the {cam_name} ({area}). "
                       f"Read the photo {path} and judge it using the 'Person-alert check' section of "
                       "CLAUDE.md. Reply with exactly one JSON line: "
                       '{"verdict": "person|dog|nothing|unsure", "reason": "<one short sentence>"}')
@@ -129,13 +135,13 @@ class PersonCheck:
         log.info("person check (Sonnet) %s: %s - %s", path.name, verdict, reason)
         try:
             with open(cls.DIR / "verdicts.jsonl", "a") as f:
-                f.write(json.dumps({"t": t, "photo": path.name, "cam": cam_name,
+                f.write(json.dumps({"t": t, "photo": path.name, "cam": cam_name, "area": area,
                                     "verdict": verdict, "reason": reason}) + "\n")
         except Exception as e:
             log.warning("person check: could not save verdict: %s", e)
         if verdict in ("dog", "nothing"):
             what = "it was just Dog" if verdict == "dog" else "nothing there"
-            notify(f"False alarm: {what}", f"The {clock(t)} person alert on the outdoor: {reason}",
+            notify(f"False alarm: {what}", f"The {clock(t)} person alert {place(area)}: {reason}",
                    priority=2, tags="dog" if verdict == "dog" else "white_check_mark")
 
 
@@ -728,8 +734,8 @@ class Cam:
                     log.info("person seen on %s (best conf %.2f)", self.name, self.person_snap_p)
                     notify("Person on camera", f"{self.name}: someone is in view ({self.area})",
                            self.person_snap, priority=4, tags="bust_in_silhouette", actions=PersonMute.action())
-                    if "outdoor" in str(self.area).lower() and self.person_snap is not None:
-                        PersonCheck.start(self.name, self.person_snap, now)
+                    if PersonCheck.wanted(self.area) and self.person_snap is not None:
+                        PersonCheck.start(self.name, self.area, self.person_snap, now)
                 self.person_snap_p = 0.0
             if best:
                 self.raw_t = now
