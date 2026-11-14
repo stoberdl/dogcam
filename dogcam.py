@@ -64,13 +64,16 @@ def place(area):
     return f"on the {a}" if "outdoor" in a.lower() else f"in the {a}"
 
 
-def notify(title, msg, frame=None, priority=3, tags="dog", actions=None):
+def notify(title, msg, frame=None, priority=3, tags="dog", actions=None, gif=None):
     log.info("NOTIFY %s | %s", title, msg)
     headers = {"Title": title, "Message": msg, "Priority": str(priority), "Tags": tags}
     if actions:
         headers["Actions"] = actions
     data = b""
-    if frame is not None:
+    if gif:                                  # outdoor GIF, same clip as Discord
+        data = gif
+        headers["Filename"] = "dog.gif"
+    elif frame is not None:
         data = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
         headers["Filename"] = "dog.jpg"
 
@@ -80,6 +83,15 @@ def notify(title, msg, frame=None, priority=3, tags="dog", actions=None):
         except Exception as e:
             log.warning("ntfy failed: %s", e)
     threading.Thread(target=send, daemon=True).start()
+
+
+def with_wx(title):
+    """Title plus the outside temperature, the same text the Discord posts carry."""
+    try:
+        wx = Discord.weather()
+    except Exception:
+        wx = None
+    return f"{title} \u00b7 {wx}" if wx else title
 
 
 class PersonCheck:
@@ -313,7 +325,7 @@ class Discord:
             src.unlink(missing_ok=True)
 
     @classmethod
-    def post(cls, title, msg, frame, gif=False):
+    def post(cls, title, msg, frame, gif=False, clip=None):
         hook = CFG.get("discord_webhook")
         if not hook or not cls.on():
             return
@@ -346,8 +358,8 @@ class Discord:
 
         def send():
             try:
-                clip = cls.clip_gif() if gif and jpg else None
-                files = ({"file": ("dog.gif", clip, "image/gif")} if clip
+                gif_ = (clip if clip is not None else cls.clip_gif()) if gif and jpg else None
+                files = ({"file": ("dog.gif", gif_, "image/gif")} if gif_
                          else {"file": ("dog.jpg", jpg, "image/jpeg")} if jpg else None)
                 r = requests.post(hook, data={"content": f"**{title}**{wx}\n{msg}"},
                                   files=files, timeout=60)
@@ -1087,7 +1099,7 @@ class Tracker:
                    f"last seen outside at {clock(t)}")
             photo = best_photo([self.flex], self.out_t - 10, t + 5,
                                used=self.sent["phone"]) if self.mode == "outdoor" else None
-            notify("Dog came back inside", msg,
+            notify(with_wx("Dog came back inside"), msg,
                    photo if photo is not None else (self.room.snap if self.room.seen_recently(30) else None),
                    tags="dog,house")
             if self.mode == "outdoor":
@@ -1133,11 +1145,25 @@ class Tracker:
             self.wake = None
         else:
             title, msg = "Dog went out on the outdoor", f"At {clock(t)}"
-        notify(title, msg, photo if photo is not None else snap, tags="dog,sunny")
-        if self.mode == "outdoor":
-            Discord.post(title, msg, gif=True, frame=best_photo([self.flex], t - 10, now, no_people=True,
-                                                used=self.sent["discord"], min_face=POST_MIN_FACE,
-                                        variety=True))
+        phone = photo if photo is not None else snap
+        if self.mode != "outdoor":
+            notify(with_wx(title), msg, phone, tags="dog,sunny")
+            self.save()
+            return
+        post_pic = best_photo([self.flex], t - 10, now, no_people=True,
+                              used=self.sent["discord"], min_face=POST_MIN_FACE, variety=True)
+        # The phone gets the same GIF and temperature as the Discord post.
+        # One 4 s recording serves both, so the phone alert waits for it (~10-20 s); if the GIF
+        # fails or is refused, the phone gets the photo as before.
+        def send_both():
+            clip = None
+            try:
+                clip = Discord.clip_gif()
+            except Exception as e:
+                log.warning("GIF for alerts failed: %s", e)
+            notify(with_wx(title), msg, phone, tags="dog,sunny", gif=clip)
+            Discord.post(title, msg, gif=True, frame=post_pic, clip=clip or b"")
+        threading.Thread(target=send_both, daemon=True).start()
         self.save()
 
     def back_in_without_door(self, now):
