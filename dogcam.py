@@ -94,6 +94,92 @@ def with_wx(title):
     return f"{title} \u00b7 {wx}" if wx else title
 
 
+class OutdoorBuffer:
+    """The last 10 minutes of outdoor video, kept in RAM. GIFs used to be a fresh 4 s recording started *after* the alert was confirmed, by which time
+    she had often walked out of view, so the clip was an empty outdoor. Now the GIF is cut from
+    this buffer at the moment the detector actually saw her. If the buffer is down, GIFs fall back to the old live recording.
+    """
+    DIR = Path("/dev/shm/dogcam-outdoor")
+    KEEP_S = 600
+    proc = None
+
+    @classmethod
+    def run(cls):
+        url = next((c["url"] for c in CFG["cameras"] if c.get("area") == "outdoor"), None)
+        if not url:
+            return
+        cls.DIR.mkdir(parents=True, exist_ok=True)
+        for f in cls.DIR.glob("seg_*.ts"):
+            f.unlink(missing_ok=True)
+        while True:
+            try:
+                cls.proc = subprocess.Popen(
+                    [CFG["ffmpeg"], "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
+                     "-timeout", "10000000", "-i", url, "-an", "-c", "copy", "-f", "segment",
+                     "-segment_time", "2", "-reset_timestamps", "1", "-strftime", "1",
+                     str(cls.DIR / "seg_%Y%m%d-%H%M%S.ts")],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                log.info("outdoor buffer recording")
+                while cls.proc.poll() is None:
+                    time.sleep(15)
+                    old = time.time() - cls.KEEP_S
+                    for t0, f in cls.segments(include_open=True):
+                        if t0 < old:
+                            f.unlink(missing_ok=True)
+                log.info("outdoor buffer stopped (exit %s), restarting in 10s", cls.proc.returncode)
+            except Exception as e:
+                log.warning("outdoor buffer failed: %s", e)
+            time.sleep(10)
+
+    @classmethod
+    def segments(cls, include_open=False):
+        out = []
+        for f in cls.DIR.glob("seg_*.ts"):
+            try:
+                out.append((time.mktime(time.strptime(f.stem[4:], "%Y%m%d-%H%M%S")), f))
+            except ValueError:
+                pass
+        out.sort()
+        return out if include_open else out[:-1]      # the newest one is still being written
+
+    @classmethod
+    def cut(cls, t, before=1.5, length=4):
+        """Concat-list input args covering t-before .. t-before+length, or None."""
+        a = t - before
+        b = a + length
+        for _ in range(15):                          # the end may still be recording: wait up to ~30 s
+            alls = cls.segments(include_open=True)   # done when the segment being written began after b
+            if alls and alls[-1][0] >= b:
+                break
+            time.sleep(2)
+        segs = cls.segments()
+        if not segs or segs[0][0] > a:
+            return None
+        starts = [s for s, _ in segs]
+        i = max(k for k, s in enumerate(starts) if s <= a)
+        pick = [f for s, f in segs[i:] if s < b + 1]
+        if not pick:
+            return None
+        lst = cls.DIR / "cut.txt"
+        lst.write_text("".join(f"file '{f}'\n" for f in pick))
+        return ["-f", "concat", "-safe", "0", "-i", str(lst), "-ss", f"{a - starts[i]:.2f}", "-t", str(length)]
+
+
+def gif_times(cam, t0, t1, first=None, n=3):
+    """When to cut GIFs from: the photo's own moment first, then the best other shots of her in the
+    window (no person in frame), at least 8 s apart, newest buffer only."""
+    lo = max(t0, time.time() - OutdoorBuffer.KEEP_S + 10)
+    with cam.lock:
+        shots = sorted(((e[1], e[2]) for e in cam.album if lo <= e[2] <= t1 and not e[5]), reverse=True)
+    out = [first] if first and first >= lo else []
+    for _, t in shots:
+        if all(abs(t - u) >= 8 for u in out):
+            out.append(t)
+        if len(out) >= n:
+            break
+    return out
+
+
 class PersonCheck:
     """Second opinion on outdoor "Person on camera" alerts from Claude Sonnet. YOLO often calls Dog's tail or back
     a person. The alert still goes out at once; Sonnet looks at the same photo (rules in
@@ -271,19 +357,46 @@ class Discord:
     GIF_SECONDS, GIF_FPS, GIF_WIDTH = 4, 15, 960
 
     @classmethod
-    def clip_gif(cls):
+    def clip_gif(cls, times=None, live=True):
+        """GIF of her: cut from the outdoor buffer at each of `times` until one passes the checks;
+        then, if live, the old way (record 4 s now)."""
+        for t in times or ():
+            try:
+                args = OutdoorBuffer.cut(t, length=cls.GIF_SECONDS)
+            except Exception as e:
+                log.warning("GIF: buffer cut failed (%s)", e)
+                args = None
+            if not args:
+                log.info("GIF: %s is not in the outdoor buffer", time.strftime("%H:%M:%S", time.localtime(t)))
+                continue
+            data = cls._gif_from(args, "buffer " + time.strftime("%H:%M:%S", time.localtime(t)))
+            if data:
+                return data
+        if not live:
+            return None
         url = next(c["url"] for c in CFG["cameras"] if c.get("area") == "outdoor")
-        src, out = HERE / "dog_post.mp4", HERE / "dog_post.gif"
+        src = HERE / "dog_post.mp4"
         try:
             subprocess.run([CFG["ffmpeg"], "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
                             "-timeout", "10000000", "-t", str(cls.GIF_SECONDS), "-i", url,
                             "-an", "-c", "copy", "-y", str(src)], timeout=40, check=True)
+            return cls._gif_from(["-i", str(src)], "live")
+        except Exception as e:
+            log.warning("Discord GIF failed (%s), using the photo", e)
+            return None
+        finally:
+            src.unlink(missing_ok=True)
+
+    @classmethod
+    def _gif_from(cls, inp, label):
+        out = HERE / "dog_post.gif"
+        try:
             data = None
             for dither in ("sierra2_4a", "none"):
                 vf = (f"fps={cls.GIF_FPS},scale={cls.GIF_WIDTH}:-2:flags=lanczos,split[a][b];"
                       "[a]palettegen=max_colors=256:stats_mode=full[p];"
                       f"[b][p]paletteuse=dither={dither}")
-                subprocess.run([CFG["ffmpeg"], "-hide_banner", "-loglevel", "error", "-i", str(src),
+                subprocess.run([CFG["ffmpeg"], "-hide_banner", "-loglevel", "error", *inp,
                                 "-vf", vf, "-loop", "0", "-y", str(out)], timeout=120, check=True)
                 data = out.read_bytes()
                 if len(data) <= 7_500_000:
@@ -309,20 +422,19 @@ class Discord:
                     r = yolo(f, classes=[PERSON, CAT, DOG, SHEEP], conf=0.15, verbose=False)[0]
                 cls_conf = list(zip(r.boxes.cls.tolist(), r.boxes.conf.tolist()))
                 if any(int(c) == PERSON for c, _ in cls_conf):
-                    log.info("Discord GIF: possible person in the clip, using the photo")
+                    log.info("Discord GIF (%s): possible person in the clip", label)
                     return None
                 seen += any(int(c) != PERSON and v >= 0.25 for c, v in cls_conf)
             if seen < len(sample) // 2:
-                log.info("Discord GIF: she is in only %d of %d frames, using the photo", seen, len(sample))
+                log.info("Discord GIF (%s): she is in only %d of %d frames", label, seen, len(sample))
                 return None
-            log.info("Discord GIF: %d KB, she is in %d of %d frames", len(data) // 1024, seen, len(sample))
+            log.info("Discord GIF (%s): %d KB, she is in %d of %d frames", label, len(data) // 1024, seen, len(sample))
             return data
         except Exception as e:
-            log.warning("Discord GIF failed (%s), using the photo", e)
+            log.warning("Discord GIF (%s) failed: %s", label, e)
             return None
         finally:
             out.unlink(missing_ok=True)
-            src.unlink(missing_ok=True)
 
     @classmethod
     def post(cls, title, msg, frame, gif=False, clip=None):
@@ -358,7 +470,7 @@ class Discord:
 
         def send():
             try:
-                gif_ = (clip if clip is not None else cls.clip_gif()) if gif and jpg else None
+                gif_ = clip if (gif and clip) else (cls.clip_gif() if gif and jpg and clip is None else None)
                 files = ({"file": ("dog.gif", gif_, "image/gif")} if gif_
                          else {"file": ("dog.jpg", jpg, "image/jpeg")} if jpg else None)
                 r = requests.post(hook, data={"content": f"**{title}**{wx}\n{msg}"},
@@ -1099,14 +1211,25 @@ class Tracker:
                    f"last seen outside at {clock(t)}")
             photo = best_photo([self.flex], self.out_t - 10, t + 5,
                                used=self.sent["phone"]) if self.mode == "outdoor" else None
-            notify(with_wx("Dog came back inside"), msg,
-                   photo if photo is not None else (self.room.snap if self.room.seen_recently(30) else None),
-                   tags="dog,house")
-            if self.mode == "outdoor":
-                Discord.post("Dog came back inside", msg,
-                             best_photo([self.flex], self.out_t - 10, t + 5, no_people=True,
-                                        used=self.sent["discord"], min_face=POST_MIN_FACE,
-                                        variety=True))
+            phone = photo if photo is not None else (self.room.snap if self.room.seen_recently(30) else None)
+            if self.mode != "outdoor":
+                notify(with_wx("Dog came back inside"), msg, phone, tags="dog,house")
+            else:
+                used_d = self.sent["discord"]
+                post_pic = best_photo([self.flex], self.out_t - 10, t + 5, no_people=True,
+                                      used=used_d, min_face=POST_MIN_FACE, variety=True)
+                first = used_d[-1] if post_pic is not None and used_d else None
+                win = (self.out_t - 10, t + 5)
+                # GIF on "came back" posts too, from the last 10 min of buffer.
+                def send_both():
+                    clip = None
+                    try:
+                        clip = Discord.clip_gif(gif_times(self.flex, *win, first), live=False)
+                    except Exception as e:
+                        log.warning("GIF for alerts failed: %s", e)
+                    notify(with_wx("Dog came back inside"), msg, phone, tags="dog,house", gif=clip)
+                    Discord.post("Dog came back inside", msg, post_pic, gif=True, clip=clip or b"")
+                threading.Thread(target=send_both, daemon=True).start()
             self.sent = {"phone": [], "discord": []}
             self.save()
         elif direction == "in" and self.pending_out:
@@ -1158,7 +1281,8 @@ class Tracker:
         def send_both():
             clip = None
             try:
-                clip = Discord.clip_gif()
+                first = self.sent["discord"][-1] if post_pic is not None and self.sent["discord"] else None
+                clip = Discord.clip_gif(gif_times(self.flex, t - 10, time.time(), first), live=True)
             except Exception as e:
                 log.warning("GIF for alerts failed: %s", e)
             notify(with_wx(title), msg, phone, tags="dog,sunny", gif=clip)
@@ -1669,6 +1793,8 @@ if __name__ == "__main__":
         threading.Thread(target=cam.run, name=cam.name, daemon=True).start()
         threading.Thread(target=MessWatch(cam).run, name=cam.name + " mess", daemon=True).start()
     threading.Thread(target=MessWatch.warm, name="clip", daemon=True).start()
+    if CFG.get("flex_fixed_view") == "outdoor":
+        threading.Thread(target=OutdoorBuffer.run, name="outdoor buffer", daemon=True).start()
     FalseAlarms.load()
     threading.Thread(target=FalseAlarms.listen, name="feedback", daemon=True).start()
     tracker = Tracker(room, flex)
