@@ -64,24 +64,68 @@ def place(area):
     return f"on the {a}" if "outdoor" in a.lower() else f"in the {a}"
 
 
+NTFY_MAX = 1_900_000
+
+
+def phone_gif(gif):
+    """The same clip, shrunk under NTFY_MAX for the phone. None if it will not fit."""
+    if len(gif) <= NTFY_MAX:
+        return gif
+    src, out = HERE / "dog_phone_in.gif", HERE / "dog_phone.gif"
+    try:
+        src.write_bytes(gif)
+        for width, fps in ((480, 10), (400, 8), (320, 8), (260, 6)):
+            vf = (f"fps={fps},scale={width}:-2:flags=lanczos,split[a][b];"
+                  "[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=bayer:bayer_scale=3")
+            subprocess.run([CFG["ffmpeg"], "-hide_banner", "-loglevel", "error", "-i", str(src),
+                            "-vf", vf, "-loop", "0", "-y", str(out)], timeout=90, check=True)
+            data = out.read_bytes()
+            if len(data) <= NTFY_MAX:
+                log.info("phone GIF: %d KB -> %d KB (%d px, %d fps)", len(gif) // 1024, len(data) // 1024, width, fps)
+                return data
+        log.info("phone GIF: still %d KB at 260 px, sending the photo", len(data) // 1024)
+    except Exception as e:
+        log.warning("phone GIF shrink failed: %s", e)
+    finally:
+        src.unlink(missing_ok=True)
+        out.unlink(missing_ok=True)
+    return None
+
+
 def notify(title, msg, frame=None, priority=3, tags="dog", actions=None, gif=None):
     log.info("NOTIFY %s | %s", title, msg)
     headers = {"Title": title, "Message": msg, "Priority": str(priority), "Tags": tags}
     if actions:
         headers["Actions"] = actions
-    data = b""
-    if gif:                                  # outdoor GIF, same clip as Discord
-        data = gif
-        headers["Filename"] = "dog.gif"
-    elif frame is not None:
-        data = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
-        headers["Filename"] = "dog.jpg"
+
+    def jpg():
+        return cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
 
     def send():
-        try:
-            requests.put(f"https://ntfy.sh/{CFG['ntfy_topic']}", data=data, headers=headers, timeout=20)
-        except Exception as e:
-            log.warning("ntfy failed: %s", e)
+        tries = []
+        small = phone_gif(gif) if gif else None
+        if small:
+            tries.append((small, "dog.gif"))
+        if frame is not None:
+            tries.append((None, "dog.jpg"))
+        tries.append((b"", None))                  # text alone, last resort
+        for data, name in tries:
+            try:
+                if name == "dog.jpg":
+                    data = jpg()
+                h = dict(headers)
+                if name:
+                    h["Filename"] = name
+                r = requests.put(f"https://ntfy.sh/{CFG['ntfy_topic']}", data=data, headers=h, timeout=30)
+                if r.ok:
+                    if name != tries[0][1]:
+                        log.info("ntfy: sent with %s instead", name or "text only")
+                    return
+                log.warning("ntfy refused %s (%d KB): HTTP %d %s", name or "text", len(data) // 1024,
+                            r.status_code, r.text[:160].replace("\n", " "))
+            except Exception as e:
+                log.warning("ntfy failed (%s): %s", name or "text", e)
+        log.warning("ntfy: alert not delivered: %s", title)
     threading.Thread(target=send, daemon=True).start()
 
 
