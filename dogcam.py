@@ -100,7 +100,7 @@ class OutdoorBuffer:
     this buffer at the moment the detector actually saw her. If the buffer is down, GIFs fall back to the old live recording.
     """
     DIR = Path("/dev/shm/dogcam-outdoor")
-    KEEP_S = 600
+    KEEP_S = 1800                               # 30 min (~150 MB): came-back posts need her last minutes outside
     proc = None
 
     @classmethod
@@ -165,7 +165,7 @@ class OutdoorBuffer:
         return ["-f", "concat", "-safe", "0", "-i", str(lst), "-ss", f"{a - starts[i]:.2f}", "-t", str(length)]
 
 
-def gif_times(cam, t0, t1, first=None, n=3):
+def gif_times(cam, t0, t1, first=None, n=6):
     """When to cut GIFs from: the photo's own moment first, then the best other shots of her in the
     window (no person in frame), at least 8 s apart, newest buffer only."""
     lo = max(t0, time.time() - OutdoorBuffer.KEEP_S + 10)
@@ -178,6 +178,16 @@ def gif_times(cam, t0, t1, first=None, n=3):
         if len(out) >= n:
             break
     return out
+
+
+def spare_times(t0, t1, n=3):
+    """Last-resort GIF moments when none of the shots of her works: evenly spread over the window
+    (newest first). An empty outdoor is fine here; the person check still applies."""
+    lo = max(t0, time.time() - OutdoorBuffer.KEEP_S + 10)
+    hi = min(t1, time.time() - 6)
+    if hi <= lo:
+        return []
+    return [hi - (hi - lo) * k / n for k in range(n)]
 
 
 class PersonCheck:
@@ -357,10 +367,28 @@ class Discord:
     GIF_SECONDS, GIF_FPS, GIF_WIDTH = 4, 15, 960
 
     @classmethod
-    def clip_gif(cls, times=None, live=True):
-        """GIF of her: cut from the outdoor buffer at each of `times` until one passes the checks;
-        then, if live, the old way (record 4 s now)."""
-        for t in times or ():
+    def clip_gif(cls, times=None, live=True, spare=()):
+        """GIF for a post, which must always have one. Cut from the outdoor buffer at each of `times` until one shows her in most
+        frames; then `spare` moments, then 4 s live. A clip with no person but little or none of
+        her is kept as the fallback rather than posting no GIF. Never a person."""
+        cls._fallback, cls._fallback_seen = None, -1
+        data = cls._clip_gif(times, live, spare)
+        if data:
+            return data
+        if cls._fallback:
+            log.info("Discord GIF: none with her in most frames, using a person-free clip anyway")
+        return cls._fallback
+
+    _fallback = None
+
+    @classmethod
+    def _clip_gif(cls, times, live, spare):
+        start = time.time()
+        times = list(times or ())
+        for t in times + list(spare or ()):
+            if time.time() - start > 150 and (cls._fallback or t not in times):
+                log.info("GIF: out of time looking for a better clip")
+                break
             try:
                 args = OutdoorBuffer.cut(t, length=cls.GIF_SECONDS)
             except Exception as e:
@@ -388,47 +416,88 @@ class Discord:
             src.unlink(missing_ok=True)
 
     @classmethod
+    def _encode(cls, inp, out, trim=None):
+        """Encode a GIF; lighter settings if it is too big for Discord. Returns bytes or None."""
+        cut = f"trim=start_frame={trim[0]}:end_frame={trim[1]},setpts=PTS-STARTPTS," if trim else ""
+        for dither, width in (("sierra2_4a", cls.GIF_WIDTH), ("none", cls.GIF_WIDTH), ("none", 720)):
+            vf = (f"fps={cls.GIF_FPS},{cut}scale={width}:-2:flags=lanczos,split[a][b];"
+                  "[a]palettegen=max_colors=256:stats_mode=full[p];"
+                  f"[b][p]paletteuse=dither={dither}")
+            subprocess.run([CFG["ffmpeg"], "-hide_banner", "-loglevel", "error", *inp,
+                            "-vf", vf, "-loop", "0", "-y", str(out)], timeout=120, check=True)
+            data = out.read_bytes()
+            if len(data) <= 7_500_000:
+                return data
+            log.info("Discord GIF: %d KB (%s, %d px), trying lighter", len(data) // 1024, dither, width)
+        return data if len(data) <= 9_500_000 else None
+
+    @classmethod
     def _gif_from(cls, inp, label):
+        """Every 3rd frame of the GIF gets the strict person check (5 a second). Frames near a
+        hit are cut out and the longest clean stretch (at least 1.5 s) is kept, since the hit is
+        usually her fluffy tail at the lens. She has to be in most of it to return the clip;
+        a clean clip with less of her is kept in cls._fallback."""
         out = HERE / "dog_post.gif"
         try:
-            data = None
-            for dither in ("sierra2_4a", "none"):
-                vf = (f"fps={cls.GIF_FPS},scale={cls.GIF_WIDTH}:-2:flags=lanczos,split[a][b];"
-                      "[a]palettegen=max_colors=256:stats_mode=full[p];"
-                      f"[b][p]paletteuse=dither={dither}")
-                subprocess.run([CFG["ffmpeg"], "-hide_banner", "-loglevel", "error", *inp,
-                                "-vf", vf, "-loop", "0", "-y", str(out)], timeout=120, check=True)
-                data = out.read_bytes()
-                if len(data) <= 7_500_000:
-                    break
-                log.info("Discord GIF: %d KB with %s dithering, trying lighter", len(data) // 1024, dither)
-            if len(data) > 9_500_000:
-                log.info("Discord GIF: too big (%d KB), using the photo", len(data) // 1024)
+            data = cls._encode(inp, out)
+            if not data:
+                log.info("Discord GIF (%s): too big even at 720 px", label)
                 return None
-            cap = cv2.VideoCapture(str(out))
-            frames_ = []
-            while True:
-                ok, f = cap.read()
-                if not ok:
+            for attempt in (1, 2):
+                cap = cv2.VideoCapture(str(out))
+                frames_ = []
+                while True:
+                    ok, f = cap.read()
+                    if not ok:
+                        break
+                    frames_.append(f)
+                cap.release()
+                if len(frames_) < cls.GIF_FPS:
+                    return None
+                # every 3rd frame (5 a second; CPU-only YOLO here), the frames between take the
+                # nearer checked frame's result, and a hit gets a wide margin below
+                person, her = [], []
+                for k, f in enumerate(frames_):
+                    if k % 3 and k != len(frames_) - 1:
+                        person.append(person[-1]); her.append(her[-1])
+                        continue
+                    with yolo_lock:
+                        r = yolo(f, classes=[PERSON, CAT, DOG, SHEEP], conf=0.15, verbose=False)[0]
+                    cc = list(zip(r.boxes.cls.tolist(), r.boxes.conf.tolist()))
+                    person.append(any(int(c) == PERSON for c, _ in cc))
+                    her.append(any(int(c) != PERSON and v >= 0.25 for c, v in cc))
+                if not any(person):
                     break
-                frames_.append(f)
-            cap.release()
-            sample = frames_[::max(1, len(frames_) // 8)][:8]
-            if len(sample) < 4:
-                return None
-            seen = 0
-            for f in sample:
-                with yolo_lock:
-                    r = yolo(f, classes=[PERSON, CAT, DOG, SHEEP], conf=0.15, verbose=False)[0]
-                cls_conf = list(zip(r.boxes.cls.tolist(), r.boxes.conf.tolist()))
-                if any(int(c) == PERSON for c, _ in cls_conf):
+                if attempt == 2:                     # still a hit after trimming: refuse
                     log.info("Discord GIF (%s): possible person in the clip", label)
                     return None
-                seen += any(int(c) != PERSON and v >= 0.25 for c, v in cls_conf)
-            if seen < len(sample) // 2:
-                log.info("Discord GIF (%s): she is in only %d of %d frames", label, seen, len(sample))
+                bad = set()
+                for i, p_ in enumerate(person):      # 3 frames of margin either side of a hit
+                    if p_:
+                        bad.update(range(i - 6, i + 7))
+                best, run = (0, 0), None
+                for i in range(len(frames_) + 1):
+                    if i < len(frames_) and i not in bad:
+                        run = i if run is None else run
+                    elif run is not None:
+                        if i - run > best[1] - best[0]:
+                            best = (run, i)
+                        run = None
+                if best[1] - best[0] < int(cls.GIF_FPS * 1.5):
+                    log.info("Discord GIF (%s): possible person in the clip, no clean 1.5 s", label)
+                    return None
+                log.info("Discord GIF (%s): person-like frames, keeping clean frames %d-%d of %d",
+                         label, best[0], best[1], len(frames_))
+                data = cls._encode(inp, out, trim=best)
+                if not data:
+                    return None
+            seen = sum(her)
+            if seen < len(her) // 2:
+                log.info("Discord GIF (%s): she is in only %d of %d frames", label, seen, len(her))
+                if cls._fallback is None or seen > getattr(cls, "_fallback_seen", -1):
+                    cls._fallback, cls._fallback_seen = data, seen
                 return None
-            log.info("Discord GIF (%s): %d KB, she is in %d of %d frames", label, len(data) // 1024, seen, len(sample))
+            log.info("Discord GIF (%s): %d KB, she is in %d of %d frames", label, len(data) // 1024, seen, len(her))
             return data
         except Exception as e:
             log.warning("Discord GIF (%s) failed: %s", label, e)
@@ -448,10 +517,14 @@ class Discord:
         if CFG.get("flex_fixed_view") != "outdoor":
             log.info("Discord: skipped, flex cam is not pinned to the outdoor")
             return
+        if gif and not clip:
+            # Every post has a GIF.
+            log.info("Discord: skipped, no person-free GIF could be made")
+            return
         jpg = None
         if frame is None:
             # no new person-free shot this trip: words only, never a repeat of the last photo
-            log.info("Discord: no new photo, posting text only")
+            log.info("Discord: no new photo, posting the GIF only")
         else:
             # Dog only, never a person. The photo was already picked from
             # shots with no person anywhere in the frame; check the final picture once more,
@@ -1224,7 +1297,8 @@ class Tracker:
                 def send_both():
                     clip = None
                     try:
-                        clip = Discord.clip_gif(gif_times(self.flex, *win, first), live=False)
+                        clip = Discord.clip_gif(gif_times(self.flex, *win, first), live=True,
+                                                spare=spare_times(*win))
                     except Exception as e:
                         log.warning("GIF for alerts failed: %s", e)
                     notify(with_wx("Dog came back inside"), msg, phone, tags="dog,house", gif=clip)
@@ -1282,7 +1356,8 @@ class Tracker:
             clip = None
             try:
                 first = self.sent["discord"][-1] if post_pic is not None and self.sent["discord"] else None
-                clip = Discord.clip_gif(gif_times(self.flex, t - 10, time.time(), first), live=True)
+                clip = Discord.clip_gif(gif_times(self.flex, t - 10, time.time(), first), live=True,
+                                        spare=spare_times(t - 10, time.time()))
             except Exception as e:
                 log.warning("GIF for alerts failed: %s", e)
             notify(with_wx(title), msg, phone, tags="dog,sunny", gif=clip)
