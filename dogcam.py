@@ -1865,6 +1865,24 @@ class Patrol:
 
     def maybe_patrol(self):
         now = time.time()
+        # Another tool (the Lights light-mapping probe) is driving the camera: leave it alone until the
+        # time in ptz-hold-until, then re-home, since we no longer know where it points.
+        try:
+            held = now < float((HERE / "ptz-hold-until").read_text().strip())
+        except (OSError, ValueError):
+            held = False
+        if held:
+            if not getattr(self, "held", False):
+                log.info("patrol: camera on hold for another tool (ptz-hold-until)")
+            self.held = True
+            return
+        if getattr(self, "held", False):
+            self.held = False
+            self.ptz.at = None
+            log.info("patrol: hold over - re-homing the camera")
+            self.go(self.home)
+            self.last = time.time()
+            return
         unseen = now - max(self.cam.seen_t, self.flex.seen_t, self.flex.raw_t)
         t = self.tracker
         # While she's out, look indoors once the outdoor cam has had 2 min of live video without
