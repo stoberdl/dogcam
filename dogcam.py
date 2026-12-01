@@ -92,8 +92,51 @@ def phone_gif(gif):
     return None
 
 
+def private_post(title, msg, frame=None, gif=None):
+    """"Gifs don't work on ntfy. Maybe webhook a dm to my discord? Full GIF, else the photo, else text. Returns True when Discord took it."""
+    hook = CFG.get("private_webhook")
+    if not hook:
+        return False
+    body = {"content": f"<@{CFG.get('private_user', '100000000000000001')}> **{title}**\n{msg}",
+            "allowed_mentions": {"users": [CFG.get('private_user', '100000000000000001')]}}
+    tries = []
+    if gif:
+        tries.append((gif, "dog.gif"))
+    if frame is not None:
+        tries.append((None, "dog.jpg"))
+    tries.append((None, None))
+    for data, name in tries:
+        try:
+            if name == "dog.jpg":
+                data = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
+            files = {"files[0]": (name, data)} if name else None
+            r = requests.post(hook, data={"payload_json": json.dumps(body)}, files=files, timeout=60)
+            if r.ok:
+                if name != tries[0][1]:
+                    log.info("private channel: sent with %s instead", name or "text only")
+                return True
+            log.warning("private channel refused %s: HTTP %d %s", name or "text", r.status_code, r.text[:160])
+        except Exception as e:
+            log.warning("private channel failed (%s): %s", name or "text", e)
+    return False
+
+
 def notify(title, msg, frame=None, priority=3, tags="dog", actions=None, gif=None):
     log.info("NOTIFY %s | %s", title, msg)
+    if CFG.get("private_webhook"):
+        def both():
+            sent = private_post(title, msg, frame, gif)
+            # ntfy stops (user's choice), except alerts with buttons (That's me / false alarm /
+            # Discord on-off): webhooks cannot carry buttons, so those keep a text-only ntfy copy.
+            # If Discord failed, ntfy (text + photo) is the fallback so nothing is lost.
+            if actions or not sent:
+                _ntfy(title, msg, None if sent else frame, priority, tags, actions, None)
+        threading.Thread(target=both, daemon=True).start()
+        return
+    _ntfy(title, msg, frame, priority, tags, actions, gif)
+
+
+def _ntfy(title, msg, frame=None, priority=3, tags="dog", actions=None, gif=None):
     headers = {"Title": title, "Message": msg, "Priority": str(priority), "Tags": tags}
     if actions:
         headers["Actions"] = actions
