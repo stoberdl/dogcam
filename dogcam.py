@@ -1863,15 +1863,18 @@ class Patrol:
             except Exception:
                 log.exception("patrol")
 
+    @staticmethod
+    def on_hold():
+        try:
+            return time.time() < float((HERE / "ptz-hold-until").read_text().strip())
+        except (OSError, ValueError):
+            return False
+
     def maybe_patrol(self):
         now = time.time()
         # Another tool (the Lights light-mapping probe) is driving the camera: leave it alone until the
         # time in ptz-hold-until, then re-home, since we no longer know where it points.
-        try:
-            held = now < float((HERE / "ptz-hold-until").read_text().strip())
-        except (OSError, ValueError):
-            held = False
-        if held:
+        if self.on_hold():
             if not getattr(self, "held", False):
                 log.info("patrol: camera on hold for another tool (ptz-hold-until)")
             self.held = True
@@ -1935,6 +1938,9 @@ class Patrol:
                     if hit:
                         found = (frame, hit)
                         break
+                    if self.on_hold():
+                        log.info("patrol: sweep stopped - camera wanted by another tool")
+                        return False
                     if self.flex.seen_recently(30) or t.pending_out:
                         log.info("patrol: she turned up on the outdoor cam - sweep stopped")
                         return True
