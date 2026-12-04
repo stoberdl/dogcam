@@ -92,9 +92,9 @@ def phone_gif(gif):
     return None
 
 
-def private_post(title, msg, frame=None, gif=None):
+def private_post(title, msg, frame=None, gif=None, hook=None):
     """"Gifs don't work on ntfy. Maybe webhook a dm to my discord? Full GIF, else the photo, else text. Returns True when Discord took it."""
-    hook = CFG.get("private_webhook")
+    hook = hook or CFG.get("private_webhook")
     if not hook:
         return False
     body = {"content": f"<@{CFG.get('private_user', '100000000000000001')}> **{title}**\n{msg}",
@@ -121,8 +121,16 @@ def private_post(title, msg, frame=None, gif=None):
     return False
 
 
-def notify(title, msg, frame=None, priority=3, tags="dog", actions=None, gif=None):
+def notify(title, msg, frame=None, priority=3, tags="dog", actions=None, gif=None, cam=None):
     log.info("NOTIFY %s | %s", title, msg)
+    # TEMPORARY: can't install apps on the iPhone, so the living room cam's Dog
+    # alerts (nap / wake / puke; not person alerts) are ALSO copied to the user's "Dog" Discord
+    # webhook (CFG indoor_webhook) until CFG indoor_webhook_until. Nothing else changes: ntfy is sent
+    # exactly as before. Delete indoor_webhook from config.json to stop it early.
+    hook = CFG.get("indoor_webhook")
+    if (hook and cam is not None and cam.name == CFG.get("indoor_webhook_cam", "Living room")
+            and time.time() < time.mktime(time.strptime(CFG.get("indoor_webhook_until", "2000-01-01 00:00"), "%Y-%m-%d %H:%M"))):
+        threading.Thread(target=private_post, args=(title, msg, frame, gif, hook), daemon=True).start()
     if CFG.get("private_webhook"):
         def both():
             sent = private_post(title, msg, frame, gif)
@@ -1476,7 +1484,7 @@ class Tracker:
                 photo = best_photo([cam], pts[0][0], now)
                 notify("Dog is napping", f"{place(cam.area).capitalize()} since {clock(pts[0][0])}",
                        photo if photo is not None else cam.snap, priority=2,
-                       tags="dog,zzz")
+                       tags="dog,zzz", cam=cam)
                 return
         else:
             cam = self.nap["cam"]
@@ -1499,14 +1507,14 @@ class Tracker:
         if w["cam"] in here:
             photo = best_photo([w["cam"]], w["t"] - 60, now)
             notify("Dog woke up", f"{nap.capitalize()}, still {place(w['cam'].area)}",
-                   photo if photo is not None else w["cam"].snap, tags="dog")
+                   photo if photo is not None else w["cam"].snap, tags="dog", cam=w["cam"])
         elif here:
             photo = best_photo([here[0]], w["t"] - 60, now)
             notify("Dog woke up", f"{nap.capitalize()}, now {place(here[0].area)}",
-                   photo if photo is not None else here[0].snap, tags="dog")
+                   photo if photo is not None else here[0].snap, tags="dog", cam=here[0])
         else:
             notify("Dog woke up and wandered off", f"{nap.capitalize()}, no longer {place(w['cam'].area)}",
-                   tags="dog")
+                   tags="dog", cam=w["cam"])
 
 
 class MessWatch:
@@ -1678,7 +1686,7 @@ class MessWatch:
                 aid = FalseAlarms.remember(sig, frame[max(0, Y - 40):Y + BH + 40, max(0, X - 40):X + BW + 40])
                 MessWatch.last_alert = now
                 notify("Possible puke on the floor!", f"{cam.area}: looks like {top[0][1]} ({p:.0%})",
-                       shot, priority=5, tags="warning,dog", actions=FalseAlarms.action(aid))
+                       shot, priority=5, tags="warning,dog", actions=FalseAlarms.action(aid), cam=cam)
 
         # slowly follow sunlight etc., but never inside a changed area
         still = cv2.dilate(mask, np.ones((15, 15), np.uint8)) == 0
