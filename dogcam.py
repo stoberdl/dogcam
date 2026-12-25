@@ -651,7 +651,8 @@ class Discord:
 
 def frames(url, fps):
     cmd = [CFG["ffmpeg"], "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
-           "-timeout", "10000000", "-i", url, "-vf", f"fps={fps},scale={W}:{H}",
+           "-timeout", "10000000", "-hwaccel", "auto",
+           "-i", url, "-vf", f"fps={fps},scale={W}:{H}",
            "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
