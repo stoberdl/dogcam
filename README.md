@@ -1,6 +1,6 @@
 # DogCam
 
-Watches two home cameras for my dog and tells me what she is up to: naps, trips outside, and anything worrying. I build it with Claude.
+Watches two home cameras for my dog and tells me what she is up to: naps, trips outside, and anything worrying.
 
 - **Local detection:** YOLO finds the dog and CLIP picks the best photo, all on my own machine.
 - **Few alerts:** it only speaks up when something changes.
